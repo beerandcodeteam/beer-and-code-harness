@@ -1,7 +1,7 @@
 ---
 description: Interview the developer, discover the stack, and produce a structured project description at .spec/init/project-description.md
 argument-hint: "[one-line idea of the project]"
-allowed-tools: Read, Write, Edit, Glob, Grep, Bash, AskUserQuestion, WebSearch
+allowed-tools: Skill, Agent, Read, Write, Edit, Glob, Grep, Bash, AskUserQuestion, WebSearch
 ---
 
 # init:project-description
@@ -48,17 +48,21 @@ Re-running this command must **update** the existing document, never rebuild it 
 - Update via **Edit**, not a full rewrite. Preserve the numbering of `## Core Workflows` (`### 1.`, `### 2.` …): new workflows take the next number at the end; never renumber existing ones — downstream artifacts reference them by number in their coverage tables.
 - A section, workflow, or concept the developer deleted stays deleted — restore it only if the developer explicitly confirms.
 
-### 2. Interview to close gaps
+### 2. Grill to close gaps
 
-Understand the idea, then find what's undefined. Ask the developer about the gaps that actually matter — do not interrogate on things you can infer or that don't change the shape of the system. Focus on:
+Understand the idea, then find what's undefined. Interview through the `bc-harness:grilling` skill (Skill tool) — never an improvised questionnaire: rounds of frontier questions, each with a recommended answer; facts you can look up are never asked. Signature check: the first round must arrive numbered with `❓` questions and `➡️` recommendations — otherwise the skill did not load; invoke it again.
 
-- **Purpose & audience** — who uses it, what problem it solves.
-- **Scope / MVP boundary** — what is in the first version vs deferred.
-- **Core domain concepts** — the nouns and rules that define the game/product/API.
-- **Core workflows** — the main flows, step by step.
-- **Constraints** — auth model, integrations, platform, non-goals.
-
-Use `AskUserQuestion` for discrete decisions with clear options. Ask real open questions in plain text when the answer is not a menu. Batch related questions; don't drip one at a time. Keep going until you can write each section without hand-waving. When something stays undecided, mark it explicitly as an open question rather than inventing an answer.
+- **Facts already gathered** in step 1 (stack, versions, existing docs) are settled facts — never ask the developer about them.
+- **Roots of the design tree** — the frontier starts here and grows outward as these settle:
+  - **Purpose & audience** — who uses it, what problem it solves.
+  - **Scope / MVP boundary** — what is in the first version vs deferred.
+  - **Core domain concepts** — the nouns and rules that define the game/product/API.
+  - **Core workflows** — the main flows, step by step.
+  - **Constraints** — auth model, integrations, platform, non-goals.
+- Skip branches that don't change the shape of the system — grilling is for decisions that would block development, not for trivia.
+- **Re-run:** every decision already recorded in the existing document is a settled node. Grill only the deltas (new gaps, new scope, doc-vs-environment contradictions).
+- **Done** = frontier empty **and** the developer confirms shared understanding. Do not write the document before that confirmation.
+- When something stays undecided, mark it explicitly as an open question rather than inventing an answer — it goes to `## Open Questions`.
 
 ### 3. Write the document
 

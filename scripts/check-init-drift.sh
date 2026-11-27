@@ -7,7 +7,8 @@
 # language, re-run, staleness, and close-out rules instead of referencing a
 # shared file: plugin commands must be self-contained at runtime (they execute
 # inside the developer's project, where the plugin root is not reachable via
-# @-includes). The cost of that duplication is silent drift — this script makes
+# @-includes; the interview technique itself is the plugin skill
+# skills/grilling, reachable through the Skill tool). The cost of that duplication is silent drift — this script makes
 # drift loud. Each anchor below is a sentence (or fragment) that must appear
 # verbatim in every file of its group; rewording one copy breaks the anchor
 # and fails the check.
@@ -43,8 +44,9 @@ ALL4=("$DESC" "$STORIES" "$SCHEMA" "$PHASES")
 DOWN3=("$STORIES" "$SCHEMA" "$PHASES")
 
 # --- Interview rules (all 4) ---
-check 'Use `AskUserQuestion` for discrete decisions with clear options' "${ALL4[@]}"
-check "Ask real open questions in plain text when the answer is not a menu. Batch related questions; don't drip one at a time." "${ALL4[@]}"
+check 'Interview through the `bc-harness:grilling` skill (Skill tool) — never an improvised questionnaire' "${ALL4[@]}"
+check 'rounds of frontier questions, each with a recommended answer; facts you can look up are never asked.' "${ALL4[@]}"
+check 'Signature check: the first round must arrive numbered with `❓` questions and `➡️` recommendations — otherwise the skill did not load; invoke it again.' "${ALL4[@]}"
 check 'as an open question rather than inventing' "${ALL4[@]}"
 
 # --- Re-run contract (all 4) ---

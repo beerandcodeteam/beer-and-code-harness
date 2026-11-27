@@ -94,6 +94,7 @@ Características:
 
 - **Sem issue tracker** — a descrição confirmada + ACs são a fonte de verdade. Nada de Jira.
 - **Tier de complexidade** (`light` / `standard` / `complete`) classificado por sinais objetivos (nº de requisitos, multi-repo, contratos, mensageria); ajusta a profundidade da SPEC, a obrigatoriedade do clarifier e a emissão de contratos.
+- **Grilling em vez de ACs chutados** — quando a descrição não traz ACs explícitos (ou o tier é `complete` e o dev opta), o roteador entrevista o desenvolvedor com a skill `grilling` antes de especificar qualquer coisa. As decisões vão para `.spec/features/<slug>/.handoff/grill.md`, lido pelo specifier e pelo clarifier.
 - **Checkpoints humanos** em cada etapa: confirmação do input normalizado, aprovação da SPEC, resolução de ambiguidades, confirmação da decomposição.
 - **Clarifier em duas fases** — o agente analisa a SPEC e devolve perguntas priorizadas; o roteador as apresenta ao desenvolvedor e re-invoca o agente com as respostas, que atualiza a SPEC in-place.
 - **Gate de arquitetura** — exige `AGENTS.md` / `docs/agents/` (ou avisa e marca `architecture_reference_status: missing`). Sem contexto de arquitetura o pipeline nunca planeja em silêncio.
@@ -278,6 +279,14 @@ Validado no preflight:
 - Sub-fases em `### Phase N.M:` (não viram sessão própria)
 - Qualquer outro `## ` encerra a captura da fase anterior
 
+## Skills
+
+| Skill | Usada por | Papel |
+|---|---|---|
+| `grilling` | `/plan` §3a, toda entrevista dos `/init:*` | Técnica única de entrevista do harness: árvore de decisões perguntada em rodadas ordenadas por dependência (a *fronteira*), cada pergunta com resposta recomendada; fatos são pesquisados, nunca perguntados; termina só quando a fronteira esvazia **e** o dev confirma o entendimento compartilhado |
+
+`grilling` é adaptada de [mattpocock/skills](https://github.com/mattpocock/skills) (MIT — ver `skills/grilling/LICENSE`). Dica: adicione `When grilling, ask one question at a time.` ao seu `CLAUDE.md` se preferir perguntas sequenciais em vez de rodadas.
+
 ## Agentes
 
 Os comandos são **roteadores finos** — todo conhecimento de template vive nos agentes:
@@ -305,6 +314,7 @@ commands/
   ai-context.md                /ai-context (roteador da árvore de contexto)
 agents/                        specifier, clarifier, planner,
                                ai-context-{inspector,core,docs}
+skills/grilling/               primitivo de entrevista (rodadas sobre a fronteira)
 scripts/
   ralph.sh                     orquestrador de execução por fases
   ralph-watch.sh               painel ao vivo do run (lê .phases/state/)
@@ -333,5 +343,6 @@ Sobre o `check-init-drift.sh`: os quatro `commands/init/*.md` **inlinam de prop�
 - **Confie, mas verifique** — todo artefato entregue por agente é validado mecanicamente (existência, headings, contagens) pelo roteador.
 - **Realidade ≠ intenção** — `/ai-context` documenta só o implementado; `.spec/` é invisível para ele. A cadeia `.spec/` documenta a intenção.
 - **Sem escrita em git pelos comandos** — o desenvolvedor revisa com `git diff` e commita manualmente. O único que commita é o `ralph.sh`, por design (um commit por fase validada).
+- **Uma técnica de entrevista** — todo comando que entrevista passa pela skill `grilling`; decisões são do desenvolvedor, fatos são pesquisados.
 - **Sem segredos** — `.env` nunca é lido; nomes de variáveis vêm de `.env.example`.
 - **Staleness explícita, nunca bloqueante** — stamps sha256 detectam insumos desatualizados; a decisão é sempre do desenvolvedor.

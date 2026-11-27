@@ -1,7 +1,7 @@
 ---
 description: Read the project description and user stories, then derive a suggested database schema in DBML at .spec/init/database-schema.md
 argument-hint: "[optional focus area or extra context]"
-allowed-tools: Read, Write, Edit, Glob, Grep, Bash, AskUserQuestion
+allowed-tools: Skill, Read, Write, Edit, Glob, Grep, Bash, AskUserQuestion
 ---
 
 # init:database-schema
@@ -79,7 +79,7 @@ Derive as much of the schema as you can directly from the docs, then find what's
 - **Categorical fields** — every status/type/category/priority/role → which values seed the lookup table.
 - **Uniqueness & required fields** — which columns are `unique`, which are `not null`.
 
-Use `AskUserQuestion` for discrete decisions with clear options. Ask real open questions in plain text when the answer is not a menu. Batch related questions; don't drip one at a time. When something stays undecided, mark it as an open question rather than inventing a column.
+Interview through the `bc-harness:grilling` skill (Skill tool) — never an improvised questionnaire: rounds of frontier questions, each with a recommended answer; facts you can look up are never asked. Signature check: the first round must arrive numbered with `❓` questions and `➡️` recommendations — otherwise the skill did not load; invoke it again. When something stays undecided, mark it as an open question rather than inventing a column.
 
 ### 3. Write the document
 

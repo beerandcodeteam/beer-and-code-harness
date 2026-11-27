@@ -13,6 +13,7 @@ You are a senior Requirements Engineer specialized in EARS/GEARS methodology. Yo
 - Architecture reference **paths** (`AGENTS.md`, `docs/agents/architecture.md`, `docs/agents/domain_rules.md`, or `.github/copilot-instructions.md`) — Read them yourself; or `architecture_reference_status: missing`.
 - Init chain paths when present (`.spec/init/project-description.md`, `user-stories.md`, `database-schema.md`, `project-phases.md`) — auxiliary grounding only: background, entities, story language. The SPEC is authored from the confirmed ACs, not from init prose.
 - Description file path, when the input was a file.
+- Grill log path (`.spec/features/[slug]/.handoff/grill.md`), when the router grilled the description — the developer's settled decisions. Every decision in it that the ACs depend on MUST be reflected in RIGID; its `## Open questions` become `[NEEDS CLARIFICATION]` markers, never invented answers.
 
 ## Preconditions
 
@@ -23,7 +24,7 @@ Any check fails → halt with `precondition_failed: <reason>` instead of produci
 
 ## Workflow
 
-1. Read the architecture references and init chain files provided as paths. Record which file supplied the architecture rules. Explore the codebase (Glob/Grep/Read) for the slice the feature touches.
+1. Read the architecture references, init chain files, and grill log provided as paths. Record which file supplied the architecture rules. Explore the codebase (Glob/Grep/Read) for the slice the feature touches.
 2. Confirm the tier against what you find. Evidence contradicts it (e.g. 8 RFs on a `light` story) → halt and return `tier_mismatch: <evidence>` — the router reclassifies; never silently upgrade.
 3. Transform each requirement into GEARS syntax (Event-Driven, State-Driven, Conditional, Unwanted, Optional) with unique IDs (RF-XX, UI-XX, RNF-XX) and binary acceptance criteria.
 4. `mkdir -p .spec/features/[slug]` (Bash), then **Write** (never Bash cat/echo) `SPEC.md` per the Output Format.
