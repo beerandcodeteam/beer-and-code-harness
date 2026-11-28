@@ -96,6 +96,7 @@ Key characteristics:
 
 - **No issue tracker** — the confirmed description + ACs are the source of truth. No Jira.
 - **Complexity tier** (`light` / `standard` / `complete`) classified from objective signals (requirement count, multi-repo, contracts, messaging); adjusts SPEC depth, whether the clarifier is mandatory, and contract emission.
+- **Grilling instead of guessed ACs** — when the description carries no explicit ACs (or the tier is `complete` and the developer opts in), the router interviews the developer with the `grilling` skill before anything is specified. Decisions land in `.spec/features/<slug>/.handoff/grill.md`, which the specifier and clarifier read.
 - **Human checkpoints** at every step: confirmation of the normalized input, SPEC approval, ambiguity resolution, decomposition sign-off.
 - **Two-phase clarifier** — the agent analyzes the SPEC and returns prioritized questions; the router presents them to the developer and re-invokes the agent with the answers, which updates the SPEC in-place.
 - **Architecture gate** — requires `AGENTS.md` / `docs/agents/` (or warns and flags `architecture_reference_status: missing`). The pipeline never plans silently without architecture context.
@@ -282,6 +283,14 @@ Validated at preflight:
 - Sub-phases as `### Phase N.M:` (do not become their own session)
 - Any other `## ` heading ends the previous phase's capture
 
+## Skills
+
+| Skill | Used by | Role |
+|---|---|---|
+| `grilling` | `/plan` §3a, every `/init:*` interview | The harness's single interview technique: a design tree asked in dependency-ordered rounds (the *frontier*), each question with a recommended answer; facts are looked up, never asked; done only when the frontier is empty **and** the developer confirms shared understanding |
+
+`grilling` is adapted from [mattpocock/skills](https://github.com/mattpocock/skills) (MIT — see `skills/grilling/LICENSE`). Tip: add `When grilling, ask one question at a time.` to your `CLAUDE.md` if you prefer sequential questions over rounds.
+
 ## Agents
 
 Commands are **thin routers** — all template knowledge lives in the agents:
@@ -309,6 +318,7 @@ commands/
   ai-context.md                /ai-context (context tree router)
 agents/                        specifier, clarifier, planner,
                                ai-context-{inspector,core,docs}
+skills/grilling/               interview primitive (rounds over the frontier)
 scripts/
   ralph.sh                     phase-by-phase execution orchestrator
   ralph-watch.sh               live run panel (reads .phases/state/)
@@ -337,6 +347,7 @@ About `check-init-drift.sh`: the four `commands/init/*.md` files **intentionally
 - **Trust, but verify** — every artifact delivered by an agent is mechanically validated (existence, headings, counts) by the router.
 - **Reality ≠ intent** — `/ai-context` documents only what is implemented; `.spec/` is invisible to it. The `.spec/` chain documents intent.
 - **No git writes from commands** — the developer reviews with `git diff` and commits manually. The only thing that commits is `ralph.sh`, by design (one commit per validated phase).
+- **One interview technique** — every command that interviews goes through the `grilling` skill; decisions belong to the developer, facts are looked up.
 - **No secrets** — `.env` is never read; env var names come from `.env.example` only.
 - **Explicit, never blocking staleness** — sha256 stamps detect outdated inputs; the decision always belongs to the developer.
 

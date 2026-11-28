@@ -1,7 +1,7 @@
 ---
 description: Read the project description, user stories, database schema, and any design specs, then plan the build into numbered, agent-ready phases with tasks, acceptance criteria, and feature tests at .spec/init/project-phases.md
 argument-hint: "[optional focus area or extra context]"
-allowed-tools: Read, Write, Edit, Glob, Grep, Bash, AskUserQuestion
+allowed-tools: Skill, Read, Write, Edit, Glob, Grep, Bash, AskUserQuestion
 ---
 
 # init:project-phases
@@ -94,7 +94,7 @@ Derive as much of the plan as you can directly from the docs, then ask the devel
 - **Ambiguous scope** — flows implied but not fully specified in the stories.
 - **Design coverage** — screens with no design reference: build to a sensible default, or wait for design?
 
-Use `AskUserQuestion` for discrete decisions with clear options. Ask real open questions in plain text when the answer is not a menu. Batch related questions; don't drip one at a time. When something stays undecided, mark it as an open question rather than inventing scope.
+Interview through the `bc-harness:grilling` skill (Skill tool) — never an improvised questionnaire: rounds of frontier questions, each with a recommended answer; facts you can look up are never asked. Signature check: the first round must arrive numbered with `❓` questions and `➡️` recommendations — otherwise the skill did not load; invoke it again. When something stays undecided, mark it as an open question rather than inventing scope.
 
 ## Rules for phasing
 

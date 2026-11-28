@@ -1,7 +1,7 @@
 ---
 description: Planning pipeline — produces a formal SPEC.md (GEARS RIGID/FLEXIBLE), resolved clarifications, PLAN.md, and optional contracts from a developer-provided description. Writes only under .spec/features/[slug]/; never writes application code.
 argument-hint: "<description | path-to-description-file>"
-allowed-tools: Task, Agent, Read, Write, Glob, Grep, Bash, AskUserQuestion
+allowed-tools: Task, Agent, Skill, Read, Write, Edit, Glob, Grep, Bash, AskUserQuestion
 ---
 
 # plan
@@ -16,6 +16,7 @@ Produce a complete plan — formal SPEC (GEARS RIGID/FLEXIBLE), resolved clarifi
 
 | Step | Agent | Artifact |
 |---|---|---|
+| §3a (conditional) | `bc-harness:grilling` skill (router-run) | `.spec/features/[slug]/.handoff/grill.md` |
 | §5 | `bc-harness:specifier` | `.spec/features/[slug]/SPEC.md` |
 | §6 (conditional) | `bc-harness:clarifier` | `SPEC.md` updated in-place |
 | §7 | `bc-harness:planner` | `.spec/features/[slug]/PLAN.md` + `PHASES.md` (view executável pelo `ralph.sh`) + optional `openapi.yaml` / `service.proto` / `asyncapi.yaml` |
@@ -67,7 +68,7 @@ Single parallel probe batch (Bash `test -f` + Read only what exists):
 
 - `AGENTS.md`, `docs/agents/architecture.md`, `docs/agents/domain_rules.md`, `.github/copilot-instructions.md`
 - Init chain: `.spec/init/project-description.md`, `.spec/init/user-stories.md`, `.spec/init/database-schema.md`, `.spec/init/project-phases.md`
-- Resume probe: `.spec/features/[slug]/SPEC.md`, `.spec/features/[slug]/PLAN.md`, `.spec/features/[slug]/PHASES.md`
+- Resume probe: `.spec/features/[slug]/SPEC.md`, `.spec/features/[slug]/PLAN.md`, `.spec/features/[slug]/PHASES.md`, `.spec/features/[slug]/.handoff/grill.md`
 
 Persist the resolved **paths** in pipeline context. Subsequent steps never re-probe.
 
@@ -76,10 +77,30 @@ Persist the resolved **paths** in pipeline context. Subsequent steps never re-pr
 - `PLAN.md` exists → report artifacts present (PHASES.md regenerates with PLAN.md — never diverges); ask: re-plan from the existing SPEC, regenerate everything, or stop.
 - Only `SPEC.md` exists → ask: reuse it (skip to §6/§7) or regenerate.
 - Neither → continue.
+- `grill.md` exists with `> Status: confirmed` → offer to reuse it (skip §3a, derive ACs from it) or grill again. `> Status: in-progress` → offer to resume grilling from its open questions.
+
+### 3a — (Conditional) Grill the description
+
+Drafted ACs are the router guessing at the developer's decisions. Grilling replaces the guess with an interview.
+
+| Condition | Action |
+|---|---|
+| any AC marked `(drafted)` | grill — mandatory |
+| no drafted ACs AND tier `complete` | offer grilling (AskUserQuestion); developer decides |
+| developer asks for it / reports doubts | grill |
+| otherwise | skip to §3 |
+
+Run it **in the router** — never delegate: only the main conversation talks to the developer.
+
+1. Invoke the Skill tool with `bc-harness:grilling`. Signature check: the first round must arrive numbered with `❓` questions and `➡️` recommendations. If it does not, the skill did not load — invoke it again before continuing.
+2. Subject = the description; known facts = the paths probed in §1 (Read what a question needs; never ask the developer what those files answer). Drafted ACs from §1 are only candidate recommendations (`➡️`) — never settled decisions.
+3. Log path: `.spec/features/[slug]/.handoff/grill.md` (`mkdir -p` the `.handoff/` dir first).
+4. Grill until the frontier is empty and the developer confirms shared understanding. Scope signal fires (tree keeps growing) → apply the scope rule from §Rules: propose splitting before going further.
+5. Re-derive from the confirmed log: `summary`, `acceptance_criteria[]` (each binary, tagged `(grill Qn)` with the decision it came from — **no** `(drafted)` left), `tier`. `slug` stays unless the summary changed meaning; if it changes, move `.handoff/` to the new slug dir.
 
 ### 3 — Checkpoint: confirm normalized input
 
-Present `summary`, the ACs (drafted ones flagged), `slug`, and `tier`. The developer confirms or corrects. **Confirmed ACs become the source of truth for the SPEC** — this replaces the issue tracker. Do not delegate before confirmation.
+Present `summary`, the ACs (drafted ones flagged; grilled ones cite their decision), `slug`, and `tier`. The developer confirms or corrects. **Confirmed ACs become the source of truth for the SPEC** — this replaces the issue tracker. Do not delegate before confirmation.
 
 ### 4 — Architecture gate
 
@@ -89,7 +110,7 @@ Present `summary`, the ACs (drafted ones flagged), `slug`, and `tier`. The devel
 
 ### 5 — Delegate to `specifier`
 
-**Input** (paths + short prose, see Handoff budget): confirmed summary + ACs, `slug`, `tier`, architecture reference paths (or `missing` flag), init chain paths that exist, description file path when the input was a file.
+**Input** (paths + short prose, see Handoff budget): confirmed summary + ACs, `slug`, `tier`, architecture reference paths (or `missing` flag), init chain paths that exist, description file path when the input was a file, grill log path when §3a ran.
 
 **Verify on disk** (yourself, Bash):
 
@@ -108,7 +129,7 @@ Run when `grep -c '\[NEEDS CLARIFICATION\]' SPEC.md` > 0, OR tier is `complete`,
 
 Two-phase — the subagent never talks to the developer; you do:
 
-1. **analyze** — clarifier reads the SPEC and returns prioritized questions (no edits).
+1. **analyze** — clarifier reads the SPEC (plus the grill log path when §3a ran) and returns prioritized questions (no edits).
 2. You present the questions to the developer (AskUserQuestion, one batch) and collect answers.
 3. **resolve** — re-invoke clarifier with the answers (inline when short; otherwise write `.spec/features/[slug]/.handoff/clarifier-answers.md` and pass the path). It updates the SPEC in-place and increments the version.
 
@@ -165,7 +186,7 @@ Closing lines: unresolved markers count (when > 0), then the execution handoff �
 ## Rules
 
 - **Thin router** — no SPEC/PLAN template content in this file; agents own the shapes.
-- **Delegate plugin-namespaced** (`bc-harness:specifier`, `bc-harness:clarifier`, `bc-harness:planner`), never bare.
+- **Delegate plugin-namespaced** (`bc-harness:specifier`, `bc-harness:clarifier`, `bc-harness:planner`), never bare. Interviews go through the `bc-harness:grilling` skill — never improvise a separate interview.
 - **Never write application code.** The pipeline writes only under `.spec/features/[slug]/` (router itself only under `.handoff/`).
 - **No issue tracker** — the confirmed description + ACs are the source of truth; never invent an external reference.
 - Scope grows mid-planning → stop, propose splitting into smaller features and re-running `/plan` per slice.
