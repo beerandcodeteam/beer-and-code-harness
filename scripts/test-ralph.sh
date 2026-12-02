@@ -69,6 +69,7 @@ bump() {
 
 model=""
 outfmt=""
+skip_perms=0
 
 if [ "$name" = "claude" ]; then
   # claude -p real le stdin quando nao e TTY: se o ralph nao redirecionar
@@ -104,6 +105,7 @@ elif [ "$name" = "agy" ]; then
       --mode) [ "$2" = "plan" ] && verify=1; shift 2 ;;
       --model) model="$2"; shift 2 ;;
       --output-format) outfmt="$2"; shift 2 ;;
+      --dangerously-skip-permissions) skip_perms=1; shift ;;
       -*) shift ;;
       *) shift ;;
     esac
@@ -124,6 +126,13 @@ grep -q '^RALPH_VERIFY' <<< "$prompt" && verify=1
 # Grava o modelo pedido para a sessao verificadora (assert do teste de modelo).
 if [ "$verify" -eq 1 ] && [ -n "$model" ]; then
   echo "$model" > "$state/verify_model"
+fi
+if [ "$name" = "agy" ]; then
+  if [ "$verify" -eq 1 ]; then
+    echo "$skip_perms" > "$state/agy_verify_skip"
+  else
+    echo "$skip_perms" > "$state/agy_impl_skip"
+  fi
 fi
 
 # --- verificador independente ------------------------------------------------
@@ -1571,6 +1580,40 @@ assert_eq "$rc" "0" "exit 0 (limite nao consome ciclo e retoma)"
 commits=$(git -C "$d/repo" rev-list --count HEAD)
 assert_eq "$commits" "3" "fases commitadas apos a espera"
 assert_contains "$d/out.log" "Limite de uso atingido" "limite detectado no output do agy"
+
+# ---------------------------------------------------------------------------
+header "48. Antigravity (agy) — permissoes em impl vs verify (Gate 3)"
+# ---------------------------------------------------------------------------
+d=$(new_case agy-perms)
+rc=$(run_ralph "$d" ok --engine agy --test-cmd "$d/test.sh")
+
+assert_eq "$rc" "0" "exit 0"
+assert_eq "$(cat "$d/state/agy_impl_skip" 2>/dev/null || echo "")" "1" "impl passa --dangerously-skip-permissions"
+assert_eq "$(cat "$d/state/agy_verify_skip" 2>/dev/null || echo "")" "0" "verify (Gate 3) NAO passa --dangerously-skip-permissions"
+
+# ---------------------------------------------------------------------------
+header "49. Antigravity (agy) — sail-guard-agy.sh bloqueia comandos fora do Sail"
+# ---------------------------------------------------------------------------
+d=$(new_case agy-sail-guard)
+mkdir -p "$d/repo/vendor/bin"
+touch "$d/repo/vendor/bin/sail"
+chmod +x "$d/repo/vendor/bin/sail"
+guard="$ROOT/.agents/plugins/bc-harness/scripts/sail-guard-agy.sh"
+if [ -x "$guard" ]; then
+  printf '{"cwd":"%s","toolCall":{"name":"run_command","args":{"CommandLine":"php artisan migrate"}}}' "$d/repo" | bash "$guard" > "$d/guard_deny.json" 2>&1
+  rc=$?
+  assert_eq "0" "$rc" "sail-guard-agy sai 0 ao emitir JSON de decisao"
+  assert_contains "$d/guard_deny.json" '"decision":"deny"' "emite decision deny para php artisan"
+  assert_contains "$d/guard_deny.json" './vendor/bin/sail artisan migrate' "sugere comando via Sail"
+
+  printf '{"cwd":"%s","toolCall":{"name":"run_command","args":{"CommandLine":"./vendor/bin/sail artisan migrate"}}}' "$d/repo" | bash "$guard" > "$d/guard_allow.json" 2>&1
+  rc_ok=$?
+  assert_eq "0" "$rc_ok" "sail-guard-agy permite comando via Sail"
+  assert_contains "$d/guard_allow.json" '"decision":"allow"' "emite decision allow para comando via Sail"
+  assert_not_contains "$d/guard_allow.json" '"deny"' "nao bloqueia comando via Sail"
+else
+  bad "sail-guard-agy.sh ausente ou sem permissao de execucao ($guard)"
+fi
 
 # ---------------------------------------------------------------------------
 echo ""

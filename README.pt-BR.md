@@ -54,6 +54,17 @@ Os comandos ficam disponíveis com namespace: `/bc-harness:init`, `/bc-harness:p
 ### OpenCode
 O repositório disponibiliza configuração nativa para OpenCode (`opencode.json` e `.opencode/`). Comandos customizados (`/init`, `/plan`, `/ai-context`, etc.) e agentes especializados (`planner`, `specifier`, `clarifier`, etc.) são carregados automaticamente quando executados na raiz deste repositório ou quando referenciados no seu projeto OpenCode.
 
+### Antigravity CLI (`agy`)
+O repositório disponibiliza um plugin nativo para o Antigravity em `.agents/plugins/bc-harness/` (com `skills/` para `/init`, `/init-project-description`, `/init-user-stories`, `/init-database-schema`, `/init-project-phases`, `/plan`, `/ai-context`, `agents/` para delegação de subagentes e `hooks.json` com `sail-guard-agy.sh`). Para instalar globalmente em qualquer projeto:
+
+```bash
+agy plugin install /caminho/para/beer-and-code-harness/.agents/plugins/bc-harness
+```
+
+*(Se você instalou anteriormente a raiz do repositório via importação do Claude Code, execute `agy plugin uninstall bc-harness` antes para substituir pelo plugin nativo.)*
+
+Ao executar `ralph.sh --engine agy`, as fases de implementação (`impl`) utilizam `--dangerously-skip-permissions` para que edições e comandos de build/teste rodem em modo headless sem bloqueios, enquanto o Gate 3 (`verify`) roda estritamente somente leitura com `--mode plan` e sem `--dangerously-skip-permissions`.
+
 O `ralph.sh` é um script bash independente — copie ou referencie `scripts/ralph.sh` e rode direto no repositório do projeto-alvo.
 
 **Pré-requisitos do ralph.sh:**
@@ -316,6 +327,7 @@ Os dois writers de `/ai-context` rodam em paralelo (arquivos disjuntos, digest r
 .claude-plugin/plugin.json     manifest do plugin de Claude Code
 opencode.json                  schema de configuracao do OpenCode
 .opencode/                     comandos, agentes e plugins do OpenCode
+.agents/plugins/bc-harness/    plugin nativo do Antigravity (agy): skills, agents, hooks.json, sail-guard-agy.sh
 commands/
   init.md                      /init (roteador diagnóstico)
   init/                        /init:project-description, user-stories,

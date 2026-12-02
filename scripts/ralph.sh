@@ -1377,7 +1377,7 @@ run_engine() {
       else
         local quiet=0
         $DASHBOARD && quiet=1
-        if agy -p "$(cat "$prompt_file")" --output-format stream-json "${model_args[@]}" < /dev/null 2>&1 \
+        if agy --dangerously-skip-permissions -p "$(cat "$prompt_file")" --output-format stream-json "${model_args[@]}" < /dev/null 2>&1 \
              | tee "$log_file" \
              | stream_watch "$LIVE_STATE" "${RALPH_PHASE_NUM:-0}" "$quiet" "$CURRENT_PHASE_FILE"; then
           rc=0
