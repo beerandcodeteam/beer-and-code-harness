@@ -56,6 +56,17 @@ Commands are namespaced: `/bc-harness:init`, `/bc-harness:plan`, etc. (abbreviat
 ### OpenCode
 This repository provides native OpenCode configuration (`opencode.json` and `.opencode/`). Custom commands (`/init`, `/plan`, `/ai-context`, etc.) and specialized agents (`planner`, `specifier`, `clarifier`, etc.) are detected automatically when running inside this repository or when linked into your OpenCode project directory.
 
+### Antigravity CLI (`agy`)
+This repository provides a native Antigravity plugin at `.agents/plugins/bc-harness/` (with `skills/` for `/init`, `/init-project-description`, `/init-user-stories`, `/init-database-schema`, `/init-project-phases`, `/plan`, `/ai-context`, `agents/` for subagent delegation, and `hooks.json` for `sail-guard-agy.sh`). To install it globally for any project:
+
+```bash
+agy plugin install /path/to/beer-and-code-harness/.agents/plugins/bc-harness
+```
+
+*(If you previously installed the repository root via Claude Code import, run `agy plugin uninstall bc-harness` first so the native plugin replaces it cleanly.)*
+
+When running `ralph.sh --engine agy`, implementation phases (`impl`) run with `--dangerously-skip-permissions` so file edits and build/test commands execute headlessly without stalling, while Gate 3 (`verify`) runs strictly read-only with `--mode plan` and without `--dangerously-skip-permissions`.
+
 `ralph.sh` is a standalone bash script — copy or reference `scripts/ralph.sh` and run it directly in the target project's repository.
 
 **ralph.sh prerequisites:**
@@ -320,6 +331,7 @@ The two `/ai-context` writers run in parallel (disjoint files, read-only digest)
 .claude-plugin/plugin.json     Claude Code plugin manifest
 opencode.json                  OpenCode configuration schema
 .opencode/                     OpenCode commands, agents, and plugins
+.agents/plugins/bc-harness/    Native Antigravity (agy) plugin: skills, agents, hooks.json, sail-guard-agy.sh
 commands/
   init.md                      /init (diagnostic router)
   init/                        /init:project-description, user-stories,
