@@ -69,6 +69,7 @@ bump() {
 
 model=""
 outfmt=""
+skip_perms=0
 
 if [ "$name" = "claude" ]; then
   # claude -p real le stdin quando nao e TTY: se o ralph nao redirecionar
@@ -80,6 +81,32 @@ if [ "$name" = "claude" ]; then
       --allowedTools) verify=1; shift 2 ;;
       --model) model="$2"; shift 2 ;;
       --output-format) outfmt="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+elif [ "$name" = "opencode" ]; then
+  [ -t 0 ] || cat > /dev/null
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      run) shift ;;
+      --pure) verify=1; shift ;;
+      --model|-m) model="$2"; shift 2 ;;
+      --format) outfmt="$2"; shift 2 ;;
+      --auto) shift ;;
+      -*) shift ;;
+      *) [ -z "$prompt" ] && prompt="$1"; shift ;;
+    esac
+  done
+elif [ "$name" = "agy" ]; then
+  [ -t 0 ] || cat > /dev/null
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -p|--print|--prompt) prompt="$2"; shift 2 ;;
+      --mode) [ "$2" = "plan" ] && verify=1; shift 2 ;;
+      --model) model="$2"; shift 2 ;;
+      --output-format) outfmt="$2"; shift 2 ;;
+      --dangerously-skip-permissions) skip_perms=1; shift ;;
+      -*) shift ;;
       *) shift ;;
     esac
   done
@@ -99,6 +126,13 @@ grep -q '^RALPH_VERIFY' <<< "$prompt" && verify=1
 # Grava o modelo pedido para a sessao verificadora (assert do teste de modelo).
 if [ "$verify" -eq 1 ] && [ -n "$model" ]; then
   echo "$model" > "$state/verify_model"
+fi
+if [ "$name" = "agy" ]; then
+  if [ "$verify" -eq 1 ]; then
+    echo "$skip_perms" > "$state/agy_verify_skip"
+  else
+    echo "$skip_perms" > "$state/agy_impl_skip"
+  fi
 fi
 
 # --- verificador independente ------------------------------------------------
@@ -163,6 +197,35 @@ case "$scenario" in
       exit 1
     fi
     ;;
+  opencode-fail)
+    echo "Error: opencode fatal error occurred" >&2
+    exit 1
+    ;;
+  opencode-limit)
+    if [ "$n" -eq 1 ]; then
+      echo "Rate limit reached. Reset in 30s." >&2
+      exit 1
+    fi
+    ;;
+  agy-fail)
+    echo '{"event":"result","result":{"status":"ERROR","error":"fatal error in agy"}}'
+    exit 1
+    ;;
+  agy-fail-exit0)
+    echo '{"event":"result","result":{"status":"ERROR","error":"model execution failed"}}'
+    exit 0
+    ;;
+  agy-no-result)
+    echo '{"event":"step_update","step_update":{"state":"RUNNING"}}'
+    exit 0
+    ;;
+  agy-limit)
+    if [ "$n" -eq 1 ]; then
+      echo '{"event":"step_update","step_update":{"state":"ERROR","text_delta":"RESOURCE_EXHAUSTED: quota exceeded"}}'
+      echo '{"event":"result","result":{"status":"ERROR","error":"quota exceeded"}}'
+      exit 1
+    fi
+    ;;
 esac
 
 # stall-after-red: escreve no 1o ciclo (teste vermelho), depois trava sem
@@ -210,6 +273,32 @@ if [ "$name" = "claude" ]; then
     fi
   fi
   emit_claude_ok
+elif [ "$name" = "opencode" ]; then
+  if [ "$outfmt" = "json" ]; then
+    n_tasks=$(grep -cE '^[[:space:]]*- \[[ x]\]' <<< "$prompt")
+    [ "$n_tasks" -eq 0 ] && n_tasks=1
+    for i in $(seq 1 "$n_tasks"); do
+      echo '{"type":"step_start"}'
+      echo "{\"type\":\"tool_use\",\"part\":{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"status\":\"completed\",\"title\":\"task $i\"}}}"
+      echo "{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"RALPH-TASK $i START\nRALPH-TASK $i DONE\"}}"
+      echo '{"type":"step_finish"}'
+    done
+  else
+    echo "Done."
+  fi
+elif [ "$name" = "agy" ]; then
+  if [ "$outfmt" = "stream-json" ]; then
+    n_tasks=$(grep -cE '^[[:space:]]*- \[[ x]\]' <<< "$prompt")
+    [ "$n_tasks" -eq 0 ] && n_tasks=1
+    echo '{"event":"init","conversation_id":"mock-agy","init":{"cwd":"/mock","tools":[]}}'
+    for i in $(seq 1 "$n_tasks"); do
+      echo '{"event":"step_update","step_update":{"state":"RUNNING"}}'
+      echo "{\"event\":\"step_update\",\"step_update\":{\"state\":\"DONE\",\"step_type\":\"agent_response\",\"text_delta\":\"RALPH-TASK $i START\nRALPH-TASK $i DONE\n\"}}"
+    done
+    echo '{"event":"result","result":{"status":"SUCCESS","response":"Done","duration_seconds":1,"num_turns":1}}'
+  else
+    echo "Done."
+  fi
 else
   echo "Done."
 fi
@@ -219,6 +308,8 @@ MOCK
   chmod +x "$bin/mock-engine"
   cp "$bin/mock-engine" "$bin/claude"
   cp "$bin/mock-engine" "$bin/codex"
+  cp "$bin/mock-engine" "$bin/opencode"
+  cp "$bin/mock-engine" "$bin/agy"
 }
 
 make_testcmd() {
@@ -1375,6 +1466,153 @@ if case_enabled watch-frame; then
   else
     ok "tmux ausente — integracao do quadro pulada"
   fi
+fi
+
+# ---------------------------------------------------------------------------
+header "38. OpenCode — execucao completa com sucesso (caminho feliz)"
+# ---------------------------------------------------------------------------
+d=$(new_case opencode-ok)
+rc=$(run_ralph "$d" ok --engine opencode --test-cmd "$d/test.sh")
+
+assert_eq "$rc" "0" "exit 0"
+commits=$(git -C "$d/repo" rev-list --count HEAD)
+assert_eq "$commits" "3" "2 commits de fase (1 fixture + 2)"
+assert_contains "$d/repo/.phases/.progress" "phase-01.md" "progresso registra phase-01"
+assert_contains "$d/repo/.phases/.progress" "phase-02.md" "progresso registra phase-02"
+assert_eq "$(cat "$d/state/impl_calls")" "2" "1 sessao de implementacao por fase (2 fases)"
+assert_eq "$(cat "$d/state/verify_calls")" "2" "gate 3 rodou em toda fase com opencode"
+
+# ---------------------------------------------------------------------------
+header "39. OpenCode — falha de execucao reprova no Gate 0"
+# ---------------------------------------------------------------------------
+d=$(new_case opencode-gate0-fail)
+rc=$(run_ralph "$d" opencode-fail --engine opencode --test-cmd "$d/test.sh" --max-cycles 1)
+
+assert_eq "$rc" "1" "exit 1 (reprovado pelo gate 0)"
+commits=$(git -C "$d/repo" rev-list --count HEAD)
+assert_eq "$commits" "1" "nenhum commit criado"
+assert_contains "$d/out.log" "Gate 0 vermelho" "gate 0 reportado vermelho no log"
+assert_contains "$d/out.log" "gate 0 — engine nao concluiu" "causa reportada corretamente"
+
+# ---------------------------------------------------------------------------
+header "40. OpenCode — verificador independente respeita --verify-model"
+# ---------------------------------------------------------------------------
+d=$(new_case opencode-verify-model)
+rc=$(run_ralph "$d" ok --engine opencode --verify-model "custom/verifier-model" --test-cmd "$d/test.sh")
+
+assert_eq "$rc" "0" "exit 0"
+assert_eq "$(cat "$d/state/verify_model")" "custom/verifier-model" "--verify-model repassado ao opencode"
+
+# ---------------------------------------------------------------------------
+header "41. OpenCode — limite de taxa retoma execucao"
+# ---------------------------------------------------------------------------
+d=$(new_case opencode-limit)
+rc=$(run_ralph "$d" opencode-limit --engine opencode --test-cmd "$d/test.sh" --max-cycles 1)
+
+assert_eq "$rc" "0" "exit 0 (limite nao consome ciclo e retoma)"
+commits=$(git -C "$d/repo" rev-list --count HEAD)
+assert_eq "$commits" "3" "fases commitadas apos a espera"
+assert_contains "$d/out.log" "Limite de uso atingido" "limite detectado no output do opencode"
+
+# ---------------------------------------------------------------------------
+header "42. Antigravity (agy) — execucao completa com sucesso (caminho feliz)"
+# ---------------------------------------------------------------------------
+d=$(new_case agy-ok)
+rc=$(run_ralph "$d" ok --engine agy --test-cmd "$d/test.sh")
+
+assert_eq "$rc" "0" "exit 0"
+commits=$(git -C "$d/repo" rev-list --count HEAD)
+assert_eq "$commits" "3" "2 commits de fase (1 fixture + 2)"
+assert_contains "$d/repo/.phases/.progress" "phase-01.md" "progresso registra phase-01"
+assert_contains "$d/repo/.phases/.progress" "phase-02.md" "progresso registra phase-02"
+assert_eq "$(cat "$d/state/impl_calls")" "2" "1 sessao de implementacao por fase (2 fases)"
+assert_eq "$(cat "$d/state/verify_calls")" "2" "gate 3 rodou em toda fase com agy"
+
+# ---------------------------------------------------------------------------
+header "43. Antigravity (agy) — falha de execucao reprova no Gate 0"
+# ---------------------------------------------------------------------------
+d=$(new_case agy-gate0-fail)
+rc=$(run_ralph "$d" agy-fail --engine agy --test-cmd "$d/test.sh" --max-cycles 1)
+
+assert_eq "$rc" "1" "exit 1 (reprovado pelo gate 0)"
+commits=$(git -C "$d/repo" rev-list --count HEAD)
+assert_eq "$commits" "1" "nenhum commit criado"
+assert_contains "$d/out.log" "Gate 0 vermelho" "gate 0 reportado vermelho no log"
+
+# ---------------------------------------------------------------------------
+header "44. Antigravity (agy) — exit 0 com status ERROR reprova no Gate 0"
+# ---------------------------------------------------------------------------
+d=$(new_case agy-gate0-fail-exit0)
+rc=$(run_ralph "$d" agy-fail-exit0 --engine agy --test-cmd "$d/test.sh" --max-cycles 1)
+
+assert_eq "$rc" "1" "exit 1 (status ERROR com exit 0 reprovado)"
+commits=$(git -C "$d/repo" rev-list --count HEAD)
+assert_eq "$commits" "1" "nenhum commit criado"
+assert_contains "$d/out.log" "Gate 0 vermelho" "gate 0 reportado vermelho no log"
+
+# ---------------------------------------------------------------------------
+header "45. Antigravity (agy) — encerramento sem evento result reprova no Gate 0"
+# ---------------------------------------------------------------------------
+d=$(new_case agy-gate0-no-result)
+rc=$(run_ralph "$d" agy-no-result --engine agy --test-cmd "$d/test.sh" --max-cycles 1)
+
+assert_eq "$rc" "1" "exit 1 (sem evento result reprovado)"
+commits=$(git -C "$d/repo" rev-list --count HEAD)
+assert_eq "$commits" "1" "nenhum commit criado"
+assert_contains "$d/out.log" "Gate 0 vermelho" "gate 0 reportado vermelho no log"
+
+# ---------------------------------------------------------------------------
+header "46. Antigravity (agy) — verificador independente respeita --verify-model"
+# ---------------------------------------------------------------------------
+d=$(new_case agy-verify-model)
+rc=$(run_ralph "$d" ok --engine agy --verify-model "gemini-3.8-flash-low" --test-cmd "$d/test.sh")
+
+assert_eq "$rc" "0" "exit 0"
+assert_eq "$(cat "$d/state/verify_model")" "gemini-3.8-flash-low" "--verify-model repassado ao agy"
+
+# ---------------------------------------------------------------------------
+header "47. Antigravity (agy) — limite de taxa retoma execucao"
+# ---------------------------------------------------------------------------
+d=$(new_case agy-limit)
+rc=$(run_ralph "$d" agy-limit --engine agy --test-cmd "$d/test.sh" --max-cycles 1)
+
+assert_eq "$rc" "0" "exit 0 (limite nao consome ciclo e retoma)"
+commits=$(git -C "$d/repo" rev-list --count HEAD)
+assert_eq "$commits" "3" "fases commitadas apos a espera"
+assert_contains "$d/out.log" "Limite de uso atingido" "limite detectado no output do agy"
+
+# ---------------------------------------------------------------------------
+header "48. Antigravity (agy) — permissoes em impl vs verify (Gate 3)"
+# ---------------------------------------------------------------------------
+d=$(new_case agy-perms)
+rc=$(run_ralph "$d" ok --engine agy --test-cmd "$d/test.sh")
+
+assert_eq "$rc" "0" "exit 0"
+assert_eq "$(cat "$d/state/agy_impl_skip" 2>/dev/null || echo "")" "1" "impl passa --dangerously-skip-permissions"
+assert_eq "$(cat "$d/state/agy_verify_skip" 2>/dev/null || echo "")" "0" "verify (Gate 3) NAO passa --dangerously-skip-permissions"
+
+# ---------------------------------------------------------------------------
+header "49. Antigravity (agy) — sail-guard-agy.sh bloqueia comandos fora do Sail"
+# ---------------------------------------------------------------------------
+d=$(new_case agy-sail-guard)
+mkdir -p "$d/repo/vendor/bin"
+touch "$d/repo/vendor/bin/sail"
+chmod +x "$d/repo/vendor/bin/sail"
+guard="$ROOT/.agents/plugins/bc-harness/scripts/sail-guard-agy.sh"
+if [ -x "$guard" ]; then
+  printf '{"cwd":"%s","toolCall":{"name":"run_command","args":{"CommandLine":"php artisan migrate"}}}' "$d/repo" | bash "$guard" > "$d/guard_deny.json" 2>&1
+  rc=$?
+  assert_eq "0" "$rc" "sail-guard-agy sai 0 ao emitir JSON de decisao"
+  assert_contains "$d/guard_deny.json" '"decision":"deny"' "emite decision deny para php artisan"
+  assert_contains "$d/guard_deny.json" './vendor/bin/sail artisan migrate' "sugere comando via Sail"
+
+  printf '{"cwd":"%s","toolCall":{"name":"run_command","args":{"CommandLine":"./vendor/bin/sail artisan migrate"}}}' "$d/repo" | bash "$guard" > "$d/guard_allow.json" 2>&1
+  rc_ok=$?
+  assert_eq "0" "$rc_ok" "sail-guard-agy permite comando via Sail"
+  assert_contains "$d/guard_allow.json" '"decision":"allow"' "emite decision allow para comando via Sail"
+  assert_not_contains "$d/guard_allow.json" '"deny"' "nao bloqueia comando via Sail"
+else
+  bad "sail-guard-agy.sh ausente ou sem permissao de execucao ($guard)"
 fi
 
 # ---------------------------------------------------------------------------
