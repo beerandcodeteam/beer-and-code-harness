@@ -1658,6 +1658,63 @@ ACP
 fi
 
 # ---------------------------------------------------------------------------
+# 46. Hook do projeto recusa o commit -> falha visivel, nunca "Commit criado"
+#     Piloto real: o commit-msg de um projeto Laravel so aceitava letras no
+#     escopo, e feat(phase-1) tem hifen e digito. O commit_phase roda dentro de
+#     `if !`, onde o set -e nao vale: o git commit falhava e o ralph seguia.
+# ---------------------------------------------------------------------------
+reject_commits() {
+  printf '#!/bin/sh\necho "hook: mensagem fora do formato" >&2\nexit 1\n' > "$1/repo/.git/hooks/commit-msg"
+  chmod +x "$1/repo/.git/hooks/commit-msg"
+}
+
+if case_enabled commit-recusado; then
+  header "46. hook do projeto recusa o commit"
+  d=$(new_case commit-recusado)
+  reject_commits "$d"
+  rc=$(run_ralph "$d" ok --engine claude --test-cmd "$d/test.sh")
+  assert_eq 1 "$rc" "exit 1"
+  assert_not_contains "$d/out.log" "Commit criado" "nao anuncia um commit que nao existe"
+  assert_contains "$d/out.log" "git commit recusado" "diz que o commit foi recusado"
+  assert_eq 1 "$(commits "$d")" "nenhum commit novo"
+  assert_eq 1 "$(cat "$d/state/impl_calls")" "para na primeira fase, sem seguir com a arvore suja"
+
+  d=$(new_case commit-recusado-wip)
+  reject_commits "$d"
+  rc=$(run_ralph "$d" verify-incomplete-once --engine claude --test-cmd "$d/test.sh" --max-cycles 1 --keep-going)
+  assert_eq 1 "$rc" "--keep-going: exit 1"
+  assert_contains "$d/out.log" "commit wip recusado" "--keep-going: commit wip recusado e explicado"
+  assert_contains "$d/out.log" "RELATORIO FINAL" "--keep-going: termina com o relatorio, sem morrer no meio"
+  assert_eq 1 "$(cat "$d/state/impl_calls")" "--keep-going: nao segue para a fase 2 com a arvore suja"
+fi
+
+# ---------------------------------------------------------------------------
+# 47. Gate 3 recebe a evidencia do gate 2 (comando + caminho do log)
+#     Piloto real: task "rodar php artisan test --filter=X, exit 0" reprovada 3x.
+#     O prompt mandava julgar pelo "log de teste da propria fase" sem dizer onde
+#     ele fica; um verificador sem shell (kiro) nunca acha. O gate 2 ja rodou e
+#     passou: e fato do ralph, nao alegacao do implementador.
+# ---------------------------------------------------------------------------
+if case_enabled verify-evidencia-gate2; then
+  header "47. gate 3 recebe a evidencia do gate 2"
+  d=$(new_case verify-evidencia-gate2)
+  rc=$(run_ralph "$d" ok --engine claude --test-cmd "$d/test.sh")
+  assert_eq 0 "$rc" "exit 0"
+  vp="$d/repo/.phases/prompts/phase-01.verify-1.txt"
+  assert_contains "$vp" "Evidencia do gate 2" "prompt do verificador traz a secao do gate 2"
+  assert_contains "$vp" "$d/test.sh" "traz o comando que o gate 2 rodou"
+  assert_contains "$vp" ".phases/logs/phase-01.test-1.log" "traz o caminho do log da suite do ciclo"
+  if test -s "$d/repo/.phases/logs/phase-01.test-1.log"; then ok "o log citado existe quando o verificador roda"
+  else bad "o log citado existe quando o verificador roda"; fi
+
+  d=$(new_case verify-evidencia-sem-gate2)
+  rc=$(run_ralph "$d" ok --engine claude)
+  assert_eq 0 "$rc" "sem comando de teste: exit 0"
+  assert_contains "$d/out.log" "Gate 2 DESABILITADO" "sem comando de teste: gate 2 desligado"
+  assert_not_contains "$d/repo/.phases/prompts/phase-01.verify-1.txt" "Evidencia do gate 2" "sem gate 2: nao inventa evidencia"
+fi
+
+# ---------------------------------------------------------------------------
 echo ""
 echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 if [ "$FAIL" -eq 0 ]; then

@@ -1205,6 +1205,12 @@ INTRO
   echo "$prompt_file"
 }
 
+# Log da suite (gate 2) de um ciclo da fase. Fonte unica: o gate 2 escreve nele
+# e o prompt do gate 3 aponta para ele.
+phase_test_log() {
+  echo "$LOG_DIR/${1%.md}.test-${2}.log"
+}
+
 build_verify_prompt() {
   local phase_file="$1" cycle="$2"
   local prompt_file="$PROMPT_DIR/${phase_file%.md}.verify-${cycle}.txt"
@@ -1247,8 +1253,27 @@ Execucao (headless — leia com atencao):
   evidencia suficiente para alguma task, emita INCOMPLETE para ela — nunca
   termine o turno anunciando que vai aguardar algo.
 
-## Fase a verificar
 VERIFY
+    # O gate 3 so roda depois do gate 2 verde. Sem o caminho, "o log de teste da
+    # propria fase" nao tem onde ser achado, e um verificador sem shell reprova
+    # toda task do tipo "rodar os testes, exit 0" mesmo com a suite verde.
+    local test_log
+    test_log=$(phase_test_log "$phase_file" "$cycle")
+    if [ -n "$TEST_CMD" ] && [ -s "$test_log" ]; then
+      cat <<EVIDENCE
+## Evidencia do gate 2 (fato do ralph, nao alegacao do implementador)
+O ralph rodou a suite do projeto antes desta verificacao, e ela passou (exit 0).
+- Comando: $TEST_CMD
+- Log da suite deste ciclo: $test_log
+
+Para criterio de execucao de testes coberto por essa suite ("rodar X",
+"os testes passam", "exit code 0"), leia esse log e julgue por ele: se os testes
+exigidos aparecem como aprovados, o criterio esta atendido sem voce executar nada.
+Teste exigido que nao aparece no log => INCOMPLETE.
+
+EVIDENCE
+    fi
+    echo "## Fase a verificar"
     cat "$PHASES_DIR/$phase_file"
   } > "$prompt_file"
 
@@ -1808,7 +1833,13 @@ commit_phase() {
     fail "Nada para commitar apos os gates — estado inesperado."
     return 1
   fi
-  git commit -q -m "feat(phase-${phase_num}): ${phase_title}"
+  # Chamada dentro de `if !`: o set -e nao vale aqui, entao a falha do commit
+  # (ex: hook commit-msg do projeto) precisa ser checada a mao.
+  if ! git commit -q -m "feat(phase-${phase_num}): ${phase_title}"; then
+    fail "git commit recusado (hook do projeto?): a fase $phase_num passou nos gates, mas ficou sem commit."
+    fail "As mudancas continuam no working tree. Commite manualmente (ou ajuste o hook) e rode o ralph de novo."
+    return 1
+  fi
   log "Commit criado: feat(phase-${phase_num}): ${phase_title}"
 }
 
@@ -1816,7 +1847,10 @@ commit_wip() {
   local phase_num="$1"
   [ -n "$(git status --porcelain)" ] || return 0
   git add -A
-  git commit -q -m "wip(phase-${phase_num}): incomplete — see .phases/logs/"
+  if ! git commit -q -m "wip(phase-${phase_num}): incomplete — see .phases/logs/"; then
+    fail "commit wip recusado (hook do projeto?): a fase $phase_num ficou sem commit e a arvore, suja."
+    return 1
+  fi
   warn "Commit wip criado para a fase $phase_num — a proxima fase parte de arvore limpa"
 }
 
@@ -1888,7 +1922,7 @@ run_phase() {
 
       if [ -n "$TEST_CMD" ]; then state_gate "$phase_num" 2 run; else state_gate "$phase_num" 2 skip; fi
 
-      if ! gate2_tests_pass "$LOG_DIR/${phase_file%.md}.test-${cycle}.log"; then
+      if ! gate2_tests_pass "$(phase_test_log "$phase_file" "$cycle")"; then
         state_gate "$phase_num" 2 fail
         LAST_GATE="gate 2 — suite de testes do projeto"
         GATE_CAUSE="${no_change_note}${GATE_CAUSE}"
@@ -2099,7 +2133,10 @@ main() {
       failed_phases+=("$title")
       if $KEEP_GOING; then
         warn "--keep-going: seguindo para a proxima fase"
-        commit_wip "$num"
+        if ! commit_wip "$num"; then
+          warn "Parando: a proxima fase partiria de uma arvore suja"
+          break
+        fi
       else
         warn "Parando na primeira fase que falhou (use --keep-going para continuar)"
         break
