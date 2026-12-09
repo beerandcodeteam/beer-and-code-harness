@@ -55,6 +55,37 @@ Commands are namespaced: `/bc-harness:init`, `/bc-harness:plan`, etc. (abbreviat
 - Kiro engine: Kiro CLI (`kiro-cli`) logged in (`kiro-cli login`) + `jq`
 - Root of a git repository with a **clean** working tree
 
+### Kiro CLI
+
+The harness also runs on Kiro CLI. From a clone of this repository, generate the install:
+
+```bash
+scripts/kiro-install.sh                          # into ~/.kiro (every project)
+scripts/kiro-install.sh --target <project>/.kiro # one project only
+```
+
+Then, in the project:
+
+```
+kiro-cli chat --agent bc-harness
+/bc-init  |  /bc-plan <description>  |  /bc-ai-context
+```
+
+The installer generates everything from the same sources as the plugin, with no versioned copy:
+
+| Claude Code | Kiro CLI |
+|---|---|
+| `/init`, `/init:<step>`, `/plan`, `/ai-context` | skills `/bc-init`, `/bc-init-<step>`, `/bc-plan`, `/bc-ai-context` |
+| agents `bc-harness:<name>` | custom agents `bc-<name>` — the prompt is the body of `agents/*.md`, embedded in the JSON |
+| `sail-guard` hook | shell `preToolUse` hook on the `bc-harness` entry agent and on every agent with shell |
+
+- Each skill is the command plus a preamble that maps Claude Code features: delegating to an agent becomes Kiro's `subagent` tool; `AskUserQuestion` becomes a plain-text question with numbered options; `/bc-init` chains the next step by reading its skill.
+- Subagents (v2 engine) may read and write files without prompting; shell asks for approval (in Kiro's approval menu) and goes through sail-guard. The entry agent only pre-approves reads — everything else follows Kiro's normal approvals.
+- **Don't commit what the installer generates** (not even with `--target <project>/.kiro`): the files carry absolute paths to your clone. Each dev runs the installer on their own machine.
+- **Updated the harness? Re-run the installer.** A skill is a copy of the command (Kiro only substitutes `$ARGUMENTS` inside the `SKILL.md` itself) and the agents carry a copy of the prompt. Reinstalling replaces only what the installer generated: your own skills and agents, even with a `bc-` prefix, are never touched. `--uninstall` removes it.
+- Agents use Kiro CLI's universal format (the same one `/upgrade-agent` produces), read by both engines; tested on 2.28. **v2 engine** (default): full pipeline tested. **v3 engine** (early release, `kiro-cli --v3`): agents, sail-guard and subagents tested; a full `/bc-plan` was not run. On v3, Kiro checks every subagent tool call against the parent session's policy, so subagent writes ask for approval — answer `(f)` once per session. Loading a skill also asks for approval, and v3 does not substitute `$ARGUMENTS` in the body: the model fills it in.
+- To run the phases on Kiro: `scripts/ralph.sh --engine kiro` (see [Kiro engine](#kiro-engine)), which pins the v2 engine.
+
 ## Commands
 
 ### `/init` — init chain router
@@ -325,6 +356,8 @@ scripts/
   ralph.sh                     phase-by-phase execution orchestrator
   ralph-watch.sh               live run panel (reads .phases/state/)
   test-ralph.sh                red/green suite for ralph with a mock engine
+  kiro-install.sh              installs the harness on Kiro CLI (skills + agents)
+  test-kiro-install.sh         red/green suite for the Kiro installer
   check-init-drift.sh          guards against textual drift of the rules
                                duplicated across the init commands
   check-shell.sh               bash -n + shellcheck over scripts/*.sh
@@ -337,6 +370,8 @@ docs/plans/                    internal hardening plans for the harness
 scripts/test-ralph.sh        # ralph.sh suite — fake `claude`/`codex`/`kiro-cli` binaries
                              # on PATH, zero network, zero tokens; exit 0 = green
 scripts/test-ralph.sh <case> # run a single case
+scripts/test-kiro-install.sh # kiro-install.sh suite — temp target, zero network;
+                             # validates the generated agents with kiro-cli when installed
 scripts/check-shell.sh       # bash -n over all scripts + shellcheck when available
 scripts/check-init-drift.sh  # verbatim anchors for the shared init:* rules
 ```

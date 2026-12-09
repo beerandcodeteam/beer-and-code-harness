@@ -53,6 +53,37 @@ O `ralph.sh` é um script bash independente — copie ou referencie `scripts/ral
 - Engine Kiro: Kiro CLI (`kiro-cli`) com login feito (`kiro-cli login`) + `jq`
 - Raiz de um repositório git com árvore de trabalho **limpa**
 
+### Kiro CLI
+
+O harness também roda no Kiro CLI. Num clone deste repositório, gere a instalação:
+
+```bash
+scripts/kiro-install.sh                          # em ~/.kiro (todo projeto)
+scripts/kiro-install.sh --target <projeto>/.kiro # só num projeto
+```
+
+Depois, no projeto:
+
+```
+kiro-cli chat --agent bc-harness
+/bc-init  |  /bc-plan <descrição>  |  /bc-ai-context
+```
+
+O instalador gera tudo a partir das mesmas fontes do plugin, sem cópia versionada:
+
+| Claude Code | Kiro CLI |
+|---|---|
+| `/init`, `/init:<etapa>`, `/plan`, `/ai-context` | skills `/bc-init`, `/bc-init-<etapa>`, `/bc-plan`, `/bc-ai-context` |
+| agentes `bc-harness:<nome>` | custom agents `bc-<nome>` — o prompt é o corpo do `agents/*.md`, embutido no JSON |
+| hook do `sail-guard` | hook `preToolUse` do shell no agent de entrada `bc-harness` e nos agents com shell |
+
+- Cada skill é o comando com um preâmbulo que traduz os recursos do Claude Code: delegar a um agente vira a ferramenta `subagent` do Kiro; `AskUserQuestion` vira pergunta em texto com opções numeradas; o `/bc-init` encadeia a próxima etapa lendo a skill dela.
+- Nos subagents (engine v2), leitura e escrita de arquivo são liberadas; shell pede aprovação (no menu de aprovações do Kiro) e passa pelo sail-guard. O agent de entrada só libera leitura — o resto segue as aprovações normais do Kiro.
+- **Não versione o que o instalador gera** (nem no modo `--target <projeto>/.kiro`): os arquivos levam caminhos absolutos do seu clone. Cada dev roda o instalador na própria máquina.
+- **Atualizou o harness? Rode o instalador de novo.** A skill é cópia do comando (o Kiro só substitui `$ARGUMENTS` dentro do próprio `SKILL.md`) e os agents levam uma cópia do prompt. Reinstalar troca só o que o instalador gerou: skill ou agent seu, mesmo com prefixo `bc-`, nunca é tocado. `--uninstall` remove.
+- Agents no formato universal do Kiro CLI (o mesmo que o `/upgrade-agent` gera), lido pelas duas engines; testado no 2.28. **Engine v2** (padrão): pipeline completo testado. **Engine v3** (early release, `kiro-cli --v3`): agents, sail-guard e subagents testados; o `/bc-plan` completo não foi rodado. Na v3 o Kiro confere cada ferramenta do subagent contra a política da sessão pai, então a escrita dos subagents pede aprovação — responda `(f)` uma vez por sessão. Carregar uma skill também pede aprovação, e a v3 não substitui `$ARGUMENTS` no corpo: quem preenche é o modelo.
+- Para executar as fases no Kiro: `scripts/ralph.sh --engine kiro` (ver [Engine Kiro](#engine-kiro)), que fixa a engine v2.
+
 ## Comandos
 
 ### `/init` — roteador da cadeia init
@@ -321,6 +352,8 @@ scripts/
   ralph.sh                     orquestrador de execução por fases
   ralph-watch.sh               painel ao vivo do run (lê .phases/state/)
   test-ralph.sh                suite red/green do ralph com engine mock
+  kiro-install.sh              instala o harness no Kiro CLI (skills + agents)
+  test-kiro-install.sh         suite red/green do instalador do Kiro
   check-init-drift.sh          guarda contra drift textual das regras
                                duplicadas nos comandos init
   check-shell.sh               bash -n + shellcheck em scripts/*.sh
@@ -333,6 +366,8 @@ docs/plans/                    planos de hardening internos do harness
 scripts/test-ralph.sh        # suite do ralph.sh — binários fake `claude`/`codex`/`kiro-cli`
                              # no PATH, zero rede, zero token; exit 0 = verde
 scripts/test-ralph.sh <caso> # roda um caso específico
+scripts/test-kiro-install.sh # suite do kiro-install.sh — destino temporário, zero rede;
+                             # valida os agents gerados com kiro-cli quando instalado
 scripts/check-shell.sh       # bash -n em todos os scripts + shellcheck se disponível
 scripts/check-init-drift.sh  # âncoras verbatim das regras compartilhadas dos init:*
 ```
