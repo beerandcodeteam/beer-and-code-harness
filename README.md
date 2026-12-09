@@ -52,7 +52,39 @@ Commands are namespaced: `/bc-harness:init`, `/bc-harness:plan`, etc. (abbreviat
 
 - Codex engine: `npm install -g @openai/codex` + `OPENAI_API_KEY`
 - Claude engine: `npm install -g @anthropic-ai/claude-code` + `ANTHROPIC_API_KEY`
+- Kiro engine: Kiro CLI (`kiro-cli`) logged in (`kiro-cli login`) + `jq`
 - Root of a git repository with a **clean** working tree
+
+### Kiro CLI
+
+The harness also runs on Kiro CLI. From a clone of this repository, generate the install:
+
+```bash
+scripts/kiro-install.sh                          # into ~/.kiro (every project)
+scripts/kiro-install.sh --target <project>/.kiro # one project only
+```
+
+Then, in the project:
+
+```
+kiro-cli chat --agent bc-harness
+/bc-init  |  /bc-plan <description>  |  /bc-ai-context
+```
+
+The installer generates everything from the same sources as the plugin, with no versioned copy:
+
+| Claude Code | Kiro CLI |
+|---|---|
+| `/init`, `/init:<step>`, `/plan`, `/ai-context` | skills `/bc-init`, `/bc-init-<step>`, `/bc-plan`, `/bc-ai-context` |
+| agents `bc-harness:<name>` | custom agents `bc-<name>` — the prompt is the body of `agents/*.md`, embedded in the JSON |
+| `sail-guard` hook | shell `preToolUse` hook on the `bc-harness` entry agent and on every agent with shell |
+
+- Each skill is the command plus a preamble that maps Claude Code features: delegating to an agent becomes Kiro's `subagent` tool; `AskUserQuestion` becomes a plain-text question with numbered options; `/bc-init` chains the next step by reading its skill.
+- Subagents (v2 engine) may read and write files without prompting; shell asks for approval (in Kiro's approval menu) and goes through sail-guard. The entry agent only pre-approves reads — everything else follows Kiro's normal approvals.
+- **Don't commit what the installer generates** (not even with `--target <project>/.kiro`): the files carry absolute paths to your clone. Each dev runs the installer on their own machine.
+- **Updated the harness? Re-run the installer.** A skill is a copy of the command (Kiro only substitutes `$ARGUMENTS` inside the `SKILL.md` itself) and the agents carry a copy of the prompt. Reinstalling replaces only what the installer generated: your own skills and agents, even with a `bc-` prefix, are never touched. `--uninstall` removes it.
+- Agents use Kiro CLI's universal format (the same one `/upgrade-agent` produces), read by both engines; tested on 2.28. **v2 engine** (default): full pipeline tested. **v3 engine** (early release, `kiro-cli --v3`): agents, sail-guard and subagents tested; a full `/bc-plan` was not run. On v3, Kiro checks every subagent tool call against the parent session's policy, so subagent writes ask for approval — answer `(f)` once per session. Loading a skill also asks for approval, and v3 does not substitute `$ARGUMENTS` in the body: the model fills it in.
+- To run the phases on Kiro: `scripts/ralph.sh --engine kiro` (see [Kiro engine](#kiro-engine)), which pins the v2 engine.
 
 ## Commands
 
@@ -136,7 +168,7 @@ Core rules:
 
 ## `scripts/ralph.sh` — execution orchestrator
 
-Reads a phase document, splits it on the `## Phase N: <title>` heading, and feeds each phase to a **fresh** Codex CLI or Claude Code session, with no human interaction from start to finish.
+Reads a phase document, splits it on the `## Phase N: <title>` heading, and feeds each phase to a **fresh** Codex CLI, Claude Code, or Kiro CLI session, with no human interaction from start to finish.
 
 ```bash
 ./scripts/ralph.sh [options] [path-to-file]
@@ -144,7 +176,7 @@ Reads a phase document, splits it on the `## Phase N: <title>` heading, and feed
 
 With no argument, the input resolves in this order: `.spec/init/project-phases.md` → `.spec/project-phases.md` (pre-init layout, with a warning). A feature `PHASES.md` is also valid input.
 
-> **Autonomy and permissions note**: ralph is an unattended orchestrator by design. With the Claude engine, implementation sessions run with `--dangerously-skip-permissions` — the agent can edit files and run commands in the repository without prompting. Run it only in repositories you trust, ideally in a disposable branch or isolated environment (container/VM). Every phase lands as a separate commit, so `git revert`/`git reset` always gets you back. The verification session (gate 3) is restricted to read-only tools (`Read,Glob,Grep`).
+> **Autonomy and permissions note**: ralph is an unattended orchestrator by design. With the Claude engine, implementation sessions run with `--dangerously-skip-permissions` (Kiro engine: `--trust-all-tools`) — the agent can edit files and run commands in the repository without prompting. Run it only in repositories you trust, ideally in a disposable branch or isolated environment (container/VM). Every phase lands as a separate commit, so `git revert`/`git reset` always gets you back. The verification session (gate 3) is restricted to read-only tools (`Read,Glob,Grep`; on Kiro, `read,grep,glob`).
 
 ### Invariants
 
@@ -158,10 +190,10 @@ With no argument, the input resolves in this order: `.spec/init/project-phases.m
 
 | Gate | Question | How it decides |
 |---|---|---|
-| 0 | Did the engine actually finish? | claude: `is_error` in the result JSON; codex: exit code |
+| 0 | Did the engine actually finish? | claude: `is_error` in the result JSON; kiro: the stream's `runFinished`/`runError`; codex: exit code |
 | 1 | Did the session write code? | Tree signature before/after. **A signal, not a verdict** — an already-implemented phase makes the engine (correctly) write nothing; the signal feeds the fix-cycle cause |
 | 2 | Does the test suite pass? | Run **by ralph itself**, outside the agent session — the agent cannot "fake green" |
-| 3 | Is each task actually in the code? | Independent read-only verifier session that emits `TASK <n>: DONE/INCOMPLETE` per task. Runs on every phase by default (`RALPH_VERIFY=always`); on the claude engine it uses a cheap model (`sonnet`) |
+| 3 | Is each task actually in the code? | Independent read-only verifier session that emits `TASK <n>: DONE/INCOMPLETE` per task. Runs on every phase by default (`RALPH_VERIFY=always`); on the claude engine it uses a cheap model (`sonnet`); on kiro, Kiro's default or `RALPH_VERIFY_MODEL`. When gate 2 ran, the prompt carries the command and that cycle's suite log, so "tests pass" criteria can be judged |
 
 Any red gate → **fix cycle**: a fresh session receives the full phase + the real failure cause (never a generic "tests failed"). Default: 3 cycles per phase.
 
@@ -177,7 +209,7 @@ Laravel Sail projects: the suite runs **inside the container** (`vendor/bin/sail
 
 | Option | Effect |
 |---|---|
-| `--engine codex\|claude` | Implementation engine (default: `codex`) |
+| `--engine codex\|claude\|kiro` | Implementation engine (default: `codex`) |
 | `--from N` | Starts at phase N (clears progress for phases ≥ N) |
 | `--keep-going` | Continues after a phase fails (creates a `wip(phase-N)` commit; default: stop) |
 | `--max-cycles N` | Fix cycles per phase (default: 3) |
@@ -189,13 +221,24 @@ Laravel Sail projects: the suite runs **inside the container** (`vendor/bin/sail
 |---|---|
 | `RALPH_TEST_CMD` | Test command (gate 2) |
 | `RALPH_VERIFY` | Gate 3: `always` (default) \| `auto` (saves tokens: only when gate 2's verdict isn't enough) \| `off` |
-| `RALPH_VERIFY_MODEL` | Verifier model (claude default: `sonnet`) |
+| `RALPH_VERIFY_MODEL` | Verifier model (claude default: `sonnet`; codex and kiro: the CLI default) |
 | `RALPH_MAX_CYCLES` | Fix cycles per phase (default: 3) |
 | `RALPH_MAX_LIMIT_WAITS` | Consecutive usage-limit waits, per phase (default: 20) |
 | `RALPH_LIMIT_WAIT_DEFAULT` | Fallback wait in seconds (default: 1800) |
 | `RALPH_LIMIT_BUFFER` | Extra seconds after the reset (default: 60) |
+| `RALPH_KIRO_ISOLATE` | Kiro engine: `1` (default) isolates the session from the global `~/.kiro`; `0` uses the real `~/.kiro` |
 
 During each session, ralph exports `RALPH_ENGINE`, `RALPH_PHASE_TITLE`, `RALPH_PHASE_NUM`, `RALPH_PHASE_TOTAL`, `RALPH_PHASE_ATTEMPT`, and `RALPH_PHASE_MAX_ATTEMPTS` — useful for notification hooks (e.g. n8n).
+
+### Kiro engine
+
+`--engine kiro` runs each session with `kiro-cli chat --no-interactive` and the Kiro engine **pinned to v2** (`--agent-engine v2`; v3 changes the stream schema). Differences from claude:
+
+- **Isolation from the global `~/.kiro`.** Kiro injects the user's global steering, skills, and knowledge bases into every session — including other projects' — and an agent config does not prevent it. ralph runs each session in a **mirrored HOME**: a symlink to every entry of the real HOME except `~/.kiro`, plus two agents of its own (`ralph-impl` and `ralph-verify`, the latter with no write or shell) and a copy of `settings/cli.json`, so the configured default model still applies. Git, docker, composer, ssh, and npm keep seeing the real configuration. The mirror is deleted on exit. `RALPH_KIRO_ISOLATE=0` turns it off: the session runs in the real HOME with Kiro's default agent.
+- **Translated stream.** Kiro's `--output-format stream-json` emits ACP events with text split into fragments (`"R"` + `"ALPH-TASK "` + `"1 START"`). ralph reassembles the text and translates the events with `jq` into the format the panel and gate 0 already read. The phase log holds the translation; the raw stream is kept in `.phases/logs/<phase>.cycle-N.acp.jsonl`.
+- **Sail-guard.** When ralph runs from inside the harness, `scripts/sail-guard.sh` is wired as a `preToolUse` hook of the implementation agent: Kiro sends the hook the same JSON Claude Code does.
+- **Credits.** Kiro's quota is monthly: exhausted credits **abort** the run immediately instead of waiting for a reset. Throttling that escapes Kiro's internal retries uses the standard wait.
+- **Verifier.** No default model, since Kiro's catalog IDs change: it uses Kiro's default or your `chat.defaultModel`. To save credits, `RALPH_VERIFY_MODEL=claude-haiku-5.5`.
 
 ### State and progress
 
@@ -226,9 +269,9 @@ ralph publishes run state to `.phases/state/` **always**, with or without `--das
 
 ### Where per-task progress comes from
 
-A phase is **one** agent session, so ralph could not know where the session is — unless the session says so. On the claude engine it does:
+A phase is **one** agent session, so ralph could not know where the session is — unless the session says so. On the claude and kiro engines it does:
 
-The session runs with `--output-format stream-json`, which emits events line by line **while** it works. ralph reads that stream and rewrites progress into `.phases/state/live.tsv`, from four sources, in this order of precedence:
+The session runs with `--output-format stream-json`, which emits events line by line **while** it works (on kiro, the ACP stream is translated first — see [Kiro engine](#kiro-engine)). ralph reads that stream and rewrites progress into `.phases/state/live.tsv`, from four sources, in this order of precedence:
 
 1. **Text markers** (primary source). The prompt tells the agent to write, as a standalone line, `RALPH-TASK <n> START` before starting item *n* and `RALPH-TASK <n> DONE` once it is ready. It is plain text: it **depends on no tool at all** — which is what matters, because in a headless session (`claude -p`) task-list tools simply do not exist, even when the agent tries to load them via `ToolSearch`.
 2. **The agent's task list**, when the session has one (`TaskCreate`/`TaskUpdate` or `TodoWrite`): its `in_progress`/`completed` transitions become progress.
@@ -313,6 +356,8 @@ scripts/
   ralph.sh                     phase-by-phase execution orchestrator
   ralph-watch.sh               live run panel (reads .phases/state/)
   test-ralph.sh                red/green suite for ralph with a mock engine
+  kiro-install.sh              installs the harness on Kiro CLI (skills + agents)
+  test-kiro-install.sh         red/green suite for the Kiro installer
   check-init-drift.sh          guards against textual drift of the rules
                                duplicated across the init commands
   check-shell.sh               bash -n + shellcheck over scripts/*.sh
@@ -322,9 +367,11 @@ docs/plans/                    internal hardening plans for the harness
 ## Development
 
 ```bash
-scripts/test-ralph.sh        # ralph.sh suite — fake `claude`/`codex` binaries
+scripts/test-ralph.sh        # ralph.sh suite — fake `claude`/`codex`/`kiro-cli` binaries
                              # on PATH, zero network, zero tokens; exit 0 = green
 scripts/test-ralph.sh <case> # run a single case
+scripts/test-kiro-install.sh # kiro-install.sh suite — temp target, zero network;
+                             # validates the generated agents with kiro-cli when installed
 scripts/check-shell.sh       # bash -n over all scripts + shellcheck when available
 scripts/check-init-drift.sh  # verbatim anchors for the shared init:* rules
 ```
