@@ -3,7 +3,7 @@
 # ralph.sh
 #
 # Orquestrador que le um documento de fases, quebra em fases, e alimenta cada
-# uma ao Codex CLI ou Claude Code para implementacao automatica.
+# uma ao Codex CLI, Claude Code ou Kiro CLI para implementacao automatica.
 #
 # Invariantes:
 #   1. Cada fase E cada ciclo de correcao roda em sessao NOVA, com prompt
@@ -22,7 +22,7 @@
 #   ./ralph.sh [opcoes] [caminho-do-arquivo]
 #
 # Opcoes:
-#   --engine codex|claude    engine de implementacao (default: codex)
+#   --engine codex|claude|kiro  engine de implementacao (default: codex)
 #   --from N                 comeca na fase N (limpa do progresso as fases >= N)
 #   --keep-going             continua apos uma fase falhar (default: para)
 #   --max-cycles N           ciclos de correcao por fase (default: 3)
@@ -36,10 +36,19 @@
 #   O estado do run e SEMPRE publicado em .phases/state/ (run.tsv + live.tsv),
 #   com ou sem --dashboard. Para acompanhar de outro terminal:
 #       ./ralph-watch.sh /caminho/do/repo
-#   No engine claude a sessao roda com --output-format stream-json, o que da
-#   progresso POR TASK em tempo real: o prompt manda o agente registrar uma
-#   tarefa por item `- [ ]` da fase, e o ralph le essas transicoes do stream.
+#   Nos engines claude e kiro a sessao roda com --output-format stream-json, o
+#   que da progresso POR TASK em tempo real: o prompt manda o agente anunciar
+#   cada item `- [ ]` da fase, e o ralph le essas transicoes do stream (no kiro,
+#   o stream ACP e traduzido antes — ver kiro_translate).
 #   No engine codex nao ha stream equivalente: a granularidade e por fase.
+#
+# Engine kiro:
+#   Cada sessao roda num HOME espelhado (symlink para cada item do HOME real,
+#   menos ~/.kiro) com dois agents proprios: ralph-impl e ralph-verify
+#   (read-only). Sem isso o Kiro injeta em toda sessao o steering, as skills e
+#   as knowledge bases globais do usuario — inclusive de outros projetos.
+#   RALPH_KIRO_ISOLATE=0 desliga. A engine do Kiro e fixada em v2 (o stream da
+#   v3 tem outro schema) e o stream ACP e traduzido com jq.
 #
 # Input (primeiro arquivo posicional). Sem argumento, resolve nesta ordem:
 #   1. .spec/init/project-phases.md      (cadeia init)
@@ -55,7 +64,7 @@
 #   - qualquer outro `## ` encerra a captura da fase anterior
 #
 # Gates por fase (todos verdes -> commit; qualquer vermelho -> ciclo de correcao):
-#   0. engine terminou de verdade (claude: is_error no JSON; codex: exit code)
+#   0. engine terminou de verdade (claude/kiro: evento de resultado; codex: exit code)
 #   1. a sessao escreveu codigo? SINAL, nao veredito — uma fase ja implementada
 #      faz o engine (corretamente) nao escrever nada. Alimenta a causa do ciclo
 #      de correcao quando um gate posterior reprova.
@@ -96,9 +105,10 @@
 #   RALPH_MAX_LIMIT_WAITS    esperas consecutivas por limite, por fase (default: 20)
 #   RALPH_LIMIT_WAIT_DEFAULT fallback de espera em segundos (default: 1800)
 #   RALPH_LIMIT_BUFFER       segundos extras apos o reset (default: 60)
+#   RALPH_KIRO_ISOLATE       engine kiro: 1 (default) isola do ~/.kiro global | 0
 #
 # Exportadas para hooks (ex: notify-n8n.sh) durante cada sessao de engine:
-#   RALPH_ENGINE             codex | claude
+#   RALPH_ENGINE             codex | claude | kiro
 #   RALPH_PHASE_TITLE        titulo da fase corrente
 #   RALPH_PHASE_NUM          numero da fase corrente
 #   RALPH_PHASE_TOTAL        total de fases do run
@@ -110,6 +120,7 @@
 # Pre-requisitos:
 #   - Codex: npm install -g @openai/codex + OPENAI_API_KEY
 #   - Claude: npm install -g @anthropic-ai/claude-code + ANTHROPIC_API_KEY
+#   - Kiro: Kiro CLI (kiro-cli) com login feito (kiro-cli login) + jq
 #   - Raiz de um repo git, com a arvore de trabalho limpa
 
 set -euo pipefail
@@ -123,6 +134,7 @@ MAX_CYCLES="${RALPH_MAX_CYCLES:-3}"
 VERIFY_MODE="${RALPH_VERIFY:-always}"
 VERIFY_MODEL=""
 DASHBOARD=false
+KIRO_ISOLATE="${RALPH_KIRO_ISOLATE:-1}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -137,7 +149,7 @@ while [[ $# -gt 0 ]]; do
     --keep-going)  KEEP_GOING=true; shift ;;
     --no-verify)   VERIFY_MODE="off"; shift ;;
     --dashboard)   DASHBOARD=true; shift ;;
-    -h|--help)     sed -n '2,82p' "$0"; exit 0 ;;
+    -h|--help)     sed -n '2,91p' "$0"; exit 0 ;;
     *)             INPUT_FILE="$1"; shift ;;
   esac
 done
@@ -162,6 +174,8 @@ LIMIT_WAITS=0
 # Arquivo da fase corrente: o watcher do stream usa os titulos das tasks para
 # casar um arquivo escrito com a task que o menciona.
 CURRENT_PHASE_FILE=""
+# HOME espelhado das sessoes do engine kiro (kiro_home_setup); vazio = sem isolamento.
+KIRO_HOME=""
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -391,8 +405,8 @@ resolve_test_cmd() {
 }
 
 preflight_checks() {
-  if [[ "$ENGINE" != "codex" && "$ENGINE" != "claude" ]]; then
-    fail "Engine invalida: $ENGINE. Use 'codex' ou 'claude'."
+  if [[ "$ENGINE" != "codex" && "$ENGINE" != "claude" && "$ENGINE" != "kiro" ]]; then
+    fail "Engine invalida: $ENGINE. Use 'codex', 'claude' ou 'kiro'."
     exit 1
   fi
 
@@ -415,20 +429,42 @@ preflight_checks() {
   esac
 
   # Verificacao e leitura + checklist: nao precisa do modelo de implementacao.
-  # No codex nao ha default seguro de modelo barato — so aplica se pedido.
+  # No codex e no kiro nao ha default seguro de modelo barato (os IDs de modelo
+  # do Kiro mudam com o catalogo) — so aplica se pedido.
   if [ -n "${RALPH_VERIFY_MODEL:-}" ]; then
     VERIFY_MODEL="$RALPH_VERIFY_MODEL"
   elif [[ "$ENGINE" == "claude" ]]; then
     VERIFY_MODEL="sonnet"
   fi
 
-  if ! command -v "$ENGINE" &> /dev/null; then
-    if [[ "$ENGINE" == "codex" ]]; then
-      fail "codex CLI nao encontrado. Instale com: npm install -g @openai/codex"
-    else
-      fail "Claude Code CLI nao encontrado. Instale com: npm install -g @anthropic-ai/claude-code"
-    fi
+  if ! command -v "$(engine_bin)" &> /dev/null; then
+    case "$ENGINE" in
+      codex)  fail "codex CLI nao encontrado. Instale com: npm install -g @openai/codex" ;;
+      claude) fail "Claude Code CLI nao encontrado. Instale com: npm install -g @anthropic-ai/claude-code" ;;
+      kiro)   fail "Kiro CLI (kiro-cli) nao encontrado. Instale o Kiro CLI e rode 'kiro-cli login'." ;;
+    esac
     exit 1
+  fi
+
+  if [[ "$ENGINE" == "kiro" ]]; then
+    case "$KIRO_ISOLATE" in
+      0|1) ;;
+      *)
+        fail "Valor invalido para RALPH_KIRO_ISOLATE: '$KIRO_ISOLATE'. Use 1 ou 0."
+        exit 1
+        ;;
+    esac
+    # O stream ACP do Kiro so vira algo que o ralph le depois do kiro_translate.
+    if ! command -v jq &> /dev/null; then
+      fail "O engine kiro precisa de jq (traduz o stream da sessao). Instale com: apt install jq"
+      exit 1
+    fi
+    # Sem login toda sessao morre no primeiro request: cada fase falharia em
+    # segundos, queimando os ciclos de correcao.
+    if ! kiro-cli whoami < /dev/null &> /dev/null; then
+      fail "Kiro CLI sem login. Rode: kiro-cli login"
+      exit 1
+    fi
   fi
 
   if ! git rev-parse --is-inside-work-tree &> /dev/null 2>&1; then
@@ -763,10 +799,11 @@ state_tasks_from_verify() {
 }
 
 # ---------------------------------------------------------------------------
-# Watcher do stream (engine claude) — progresso por task em tempo real
+# Watcher do stream (engines claude e kiro) — progresso por task em tempo real
 # ---------------------------------------------------------------------------
 #
-# Le o JSONL de `claude --output-format stream-json` e traduz para live.tsv.
+# Le o JSONL de `claude --output-format stream-json` (ou a traducao do stream
+# ACP do kiro, ver kiro_translate) e traduz para live.tsv.
 # A lista de tarefas do agente e a fonte: o prompt manda criar UMA tarefa por
 # item `- [ ]` da fase, na mesma ordem, e marcar antes/depois de cada uma.
 # Suporta os dois nomes ja vistos no CLI: TaskCreate/TaskUpdate (2.x) e
@@ -1065,9 +1102,9 @@ PREAMBLE
 # O painel acompanha a fase task a task lendo as transicoes da lista de tarefas
 # do agente no stream. Sem este bloco o ralph so sabe "fase em execucao" e o
 # progresso por task fica parado ate o gate 3.
-# So faz sentido no claude: o codex nao expoe um stream equivalente.
+# So faz sentido com stream (claude e kiro): o codex nao expoe um equivalente.
 task_protocol_block() {
-  [[ "$ENGINE" == "claude" ]] || return 0
+  [[ "$ENGINE" == "claude" || "$ENGINE" == "kiro" ]] || return 0
   cat <<'PROTO'
 
 ## Protocolo de progresso (obrigatorio)
@@ -1241,6 +1278,13 @@ detect_usage_limit() {
   # correcao em segundos, que e exatamente o que o invariante 4 evita.
   if [[ "$ENGINE" == "claude" ]]; then
     pattern='usage limit reached|hit your (session|usage|[0-9]+-hour) limit|[0-9]+-hour limit reached|"api_error_status"[[:space:]]*:[[:space:]]*429'
+  elif [[ "$ENGINE" == "kiro" ]]; then
+    # Throttling que escapou dos retries internos do Kiro. So o evento de
+    # resultado com erro conta: o log traduzido carrega o texto do agente, que
+    # pode citar "too many requests" ao falar de um teste. Creditos esgotados
+    # (cota mensal) sao tratados antes, no run_engine: abortam em vez de esperar.
+    tail_txt=$(grep -F '"type":"result"' "$log_file" 2>/dev/null | tail -n 1 | grep -F '"is_error":true' || true)
+    pattern='throttl|too many requests|rate limit|limit reached|quota exceeded'
   else
     pattern='rate limit reached|quota exceeded|usage limit reached|too many requests'
   fi
@@ -1317,6 +1361,183 @@ wait_for_reset() {
 }
 
 # ---------------------------------------------------------------------------
+# Engine kiro — sessao isolada + traducao do stream ACP
+# ---------------------------------------------------------------------------
+#
+# O Kiro injeta em TODA sessao o que esta em ~/.kiro (steering e skills
+# globais) e as knowledge bases registradas pelo usuario — inclusive de outros
+# projetos. Numa sessao autonoma com --trust-all-tools isso compete com o
+# prompt (ex: steering que trata "main" como producao, ou que manda perguntar
+# antes de implementar) e ja fez o agente mirar o diretorio de OUTRO projeto.
+#
+# Agent config nao isola: mesmo com resources vazio o steering global entra.
+# O que isola e o HOME: a sessao roda num HOME espelhado, com symlink para cada
+# item do HOME real menos ~/.kiro. git, docker, composer, ssh e npm continuam
+# enxergando a configuracao real; o Kiro ve so os dois agents do ralph (sem a
+# ferramenta knowledge) e uma copia do settings/cli.json do usuario, para o
+# modelo default configurado continuar valendo. O login mora em
+# ~/.local/share/kiro-cli, que vem pelo symlink.
+#
+# RALPH_KIRO_ISOLATE=0 roda no HOME real, com o agent default do Kiro.
+
+engine_bin() {
+  case "$ENGINE" in
+    kiro) printf 'kiro-cli' ;;
+    *)    printf '%s' "$ENGINE" ;;
+  esac
+}
+
+# kiro_write_agent <arquivo> <nome> <descricao> <tools-json> [hook-cmd]
+kiro_write_agent() {
+  local out="$1" name="$2" desc="$3" tools="$4" hook="${5:-}"
+  jq -n --arg name "$name" --arg desc "$desc" --argjson tools "$tools" --arg hook "$hook" '
+    {name: $name, description: $desc, prompt: null,
+     mcpServers: {}, includeMcpJson: false,
+     tools: $tools, allowedTools: $tools, resources: []}
+    + (if $hook == "" then {} else
+        {hooks: {preToolUse: [{matcher: "shell", command: $hook, timeout_ms: 10000}]}}
+      end)' > "$out"
+}
+
+kiro_home_setup() {
+  [[ "$ENGINE" == "kiro" ]] || return 0
+  if [ "$KIRO_ISOLATE" != "1" ]; then
+    warn "Engine kiro sem isolamento (RALPH_KIRO_ISOLATE=0): steering, skills e knowledge bases globais do ~/.kiro entram em toda sessao."
+    return 0
+  fi
+
+  KIRO_HOME=$(mktemp -d "${TMPDIR:-/tmp}/ralph-kiro.XXXXXX")
+  local entry base
+  for entry in "$HOME"/.[!.]* "$HOME"/..?* "$HOME"/*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    base=$(basename -- "$entry")
+    [ "$base" = ".kiro" ] && continue
+    ln -s "$entry" "$KIRO_HOME/$base"
+  done
+
+  mkdir -p "$KIRO_HOME/.kiro/agents" "$KIRO_HOME/.kiro/settings"
+  # Copia, nao symlink: o Kiro escreve em settings/.
+  if [ -f "$HOME/.kiro/settings/cli.json" ]; then
+    cp "$HOME/.kiro/settings/cli.json" "$KIRO_HOME/.kiro/settings/cli.json"
+  fi
+
+  # O sail-guard (hook PreToolUse do plugin no Claude Code) recebe do Kiro o
+  # mesmo JSON ({cwd, tool_input.command}) e bloqueia com exit 2 do mesmo jeito.
+  # So existe quando o ralph roda de dentro do harness, nao copiado sozinho.
+  local guard hook=""
+  guard="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/sail-guard.sh"
+  [ -f "$guard" ] && hook="bash $(printf '%q' "$guard")"
+
+  kiro_write_agent "$KIRO_HOME/.kiro/agents/ralph-impl.json" ralph-impl \
+    "ralph: implementa uma fase" '["read","write","shell","grep","glob"]' "$hook"
+  kiro_write_agent "$KIRO_HOME/.kiro/agents/ralph-verify.json" ralph-verify \
+    "ralph: verificador independente, read-only" '["read","grep","glob"]'
+
+  log "Engine kiro: sessoes isoladas do ~/.kiro global (HOME espelhado em $KIRO_HOME)"
+}
+
+kiro_home_cleanup() {
+  [ -n "$KIRO_HOME" ] || return 0
+  # So apaga o que o proprio ralph criou. rm -rf nao segue os symlinks do
+  # espelho: remove os links, nunca o conteudo do HOME real.
+  case "$KIRO_HOME" in
+    */ralph-kiro.*) rm -rf -- "$KIRO_HOME" ;;
+  esac
+  KIRO_HOME=""
+}
+
+# kiro_chat <impl|verify> [args do chat...]
+# Engine v2 fixada: a v3 (default a partir do Kiro 3.0) muda o schema do stream.
+kiro_chat() {
+  local mode="$1"; shift
+  local -a args=(chat --no-interactive --agent-engine v2)
+  if [ "$mode" = "verify" ]; then
+    args+=("--trust-tools=read,grep,glob")
+  else
+    args+=(--trust-all-tools)
+  fi
+  if [ -n "$KIRO_HOME" ]; then
+    HOME="$KIRO_HOME" kiro-cli "${args[@]}" --agent "ralph-$mode" "$@"
+  else
+    kiro-cli "${args[@]}" "$@"
+  fi
+}
+
+# Traducao do stream ACP de `kiro-cli chat --output-format stream-json` para as
+# linhas que o stream_watch e o gate 0 ja entendem (formato do claude):
+#   - o texto do agente chega FATIADO em agent_message_chunk ("R", "ALPH-TASK ",
+#     "1 START"): e remontado e emitido a cada \n e antes de qualquer outro
+#     evento. Sem isso um marcador RALPH-TASK nunca casaria ao vivo — so no
+#     finalText do fim da sessao;
+#   - metadata (chega no meio das mensagens) nao corta o texto; o pensamento
+#     (agent_thought_chunk) e descartado, para o plano do agente nao virar START;
+#   - tool_call -> tool_use pelo campo ACP padrao kind + locations, nao pelo
+#     _meta.kiro (que muda entre engines);
+#   - runFinished/runError -> {"type":"result","is_error":...}; o finalText nao
+#     e repassado (os marcadores seriam reprocessados no fim);
+#   - linha que nao e JSON (log do Kiro no stdout) e descartada sem abortar;
+#   - engine diferente de v2 no runStarted vira resultado de erro: com outro
+#     schema, nem o progresso nem o gate 0 seriam confiaveis.
+read -r -d '' KIRO_ACP_JQ <<'JQ' || true
+def flush($b):
+  if ($b | length) > 0
+  then {type: "assistant", message: {content: [{type: "text", text: $b}]}}
+  else empty end;
+def tool_name($u):
+  if $u.kind == "edit" then "Edit"
+  elif $u.kind == "execute" then "Bash"
+  elif $u.kind == "read" then "Read"
+  elif $u.kind == "search" then "Grep"
+  else ($u.title // "tool") end;
+foreach (inputs | (fromjson? // empty) | objects) as $e (
+  {buf: "", out: [], engine: null};
+  ($e.data.update.sessionUpdate // "") as $su
+  | if $e.type == "sessionUpdate" and $su == "agent_message_chunk" then
+      .buf += ($e.data.update.content.text // "")
+      | if (.buf | test("\n")) then
+          (.buf | split("\n")) as $p
+          | .out = [flush($p[:-1] | join("\n"))]
+          | .buf = $p[-1]
+        else .out = [] end
+    elif $e.type == "metadata" then .out = []
+    else
+      .out = [flush(.buf)] | .buf = ""
+      | if $e.type == "runStarted" then .engine = ($e.data.engine // null)
+        elif $su == "tool_call" then
+          $e.data.update as $u
+          | .out += [{type: "tool_use", name: tool_name($u), input: {
+              file_path: ($u.locations[0].path // $u.rawInput.path),
+              command: $u.rawInput.command,
+              description: ($u.rawInput.__tool_use_purpose // $u.title)}}]
+        elif $e.type == "runFinished" then
+          if .engine != null and .engine != "v2" then
+            .out += [{type: "result", subtype: "error", is_error: true,
+                      result: "engine do Kiro inesperada: \(.engine) (o ralph exige v2)"}]
+          else
+            .out += [{type: "result", subtype: $e.data.status,
+                      is_error: ($e.data.status != "success"),
+                      stop_reason: $e.data.stopReason}]
+          end
+        elif $e.type == "runError" then
+          .out += [{type: "result", subtype: "error", is_error: true, result: $e.data.message}]
+        else . end
+    end;
+  .out[])
+JQ
+
+kiro_translate() { jq -Rnc --unbuffered "$KIRO_ACP_JQ"; }
+
+# Cota mensal de creditos esgotada. So olha o EVENTO DE RESULTADO com erro — o
+# texto do agente pode falar em "limit" a vontade sem disparar nada. A mensagem
+# exata do Kiro nao foi observada (so esgotando a conta): padrao largo.
+kiro_credits_exhausted() {
+  local result_line
+  result_line=$(grep -F '"type":"result"' "$1" 2>/dev/null | tail -n 1 || true)
+  grep -qF '"is_error":true' <<< "$result_line" || return 1
+  grep -qiE 'monthly (request |usage )?limit|out of credits|(insufficient|no more) credits|credits? (are |have been )?(exhausted|depleted|used up)|(reached|exceeded) (your|the) (monthly )?(usage |credit )?limit' <<< "$result_line"
+}
+
+# ---------------------------------------------------------------------------
 # Engine
 # ---------------------------------------------------------------------------
 
@@ -1341,6 +1562,31 @@ run_engine() {
         codex exec --sandbox read-only "${model_args[@]}" - < "$prompt_file" 2>&1 | tee "$log_file" || rc=$?
       else
         codex exec --sandbox danger-full-access - < "$prompt_file" 2>&1 | tee "$log_file" || rc=$?
+      fi
+    elif [[ "$ENGINE" == "kiro" ]]; then
+      # O kiro-cli nao le stdin, mas o < /dev/null fica pelo mesmo motivo do
+      # claude: nenhum engine pode consumir o stream de quem chamou.
+      if [[ "$mode" == "verify" ]]; then
+        kiro_chat verify "${model_args[@]}" "$(cat "$prompt_file")" < /dev/null 2>&1 | tee "$log_file" || rc=$?
+      else
+        # O log guarda a TRADUCAO (o que o gate 0 e o detector de limite leem);
+        # o .acp.jsonl guarda o stream cru, para diagnostico.
+        local quiet=0 raw_log="${log_file%.log}.acp.jsonl" err_log="${log_file%.log}.stderr.log"
+        $DASHBOARD && quiet=1
+        if kiro_chat impl --output-format stream-json "$(cat "$prompt_file")" < /dev/null 2> "$err_log" \
+             | tee "$raw_log" \
+             | kiro_translate \
+             | tee "$log_file" \
+             | stream_watch "$LIVE_STATE" "${RALPH_PHASE_NUM:-0}" "$quiet" "$CURRENT_PHASE_FILE"; then
+          rc=0
+        else
+          rc=$?
+        fi
+        # Erro antes do stream (login, flag invalida) so sai no stderr: leva o fim
+        # dele para o log, senao a causa do gate 0 sai vazia.
+        if [ "$rc" -ne 0 ] && [ -s "$err_log" ]; then
+          { echo "--- stderr do kiro-cli:"; tail -n 20 "$err_log"; } >> "$log_file"
+        fi
       fi
     else
       # < /dev/null: claude -p le stdin quando nao e TTY. Sem o redirect ele
@@ -1370,6 +1616,16 @@ run_engine() {
       fi
     fi
 
+    # Cota mensal: esperar o reset nao cabe num run (pode faltar semanas).
+    # Fica aqui e nao no detect_usage_limit, que roda num $(...) — um exit la
+    # dentro so mataria o subshell e o run cairia na espera.
+    if [[ "$ENGINE" == "kiro" ]] && kiro_credits_exhausted "$log_file"; then
+      fail "Creditos do Kiro esgotados — a cota e mensal, esperar o reset nao cabe num run."
+      fail "Compre creditos adicionais ou aguarde o proximo ciclo e rode o ralph de novo:"
+      fail "as fases ja concluidas sao puladas. Saida da sessao em: $log_file"
+      exit 1
+    fi
+
     local reset_epoch
     if reset_epoch=$(detect_usage_limit "$log_file"); then
       wait_for_reset "$reset_epoch"
@@ -1391,7 +1647,9 @@ GATE_CAUSE=""
 gate0_engine_finished() {
   local log_file="$1" rc="$2"
 
-  if [[ "$ENGINE" == "claude" ]]; then
+  # No kiro o log ja e a traducao do stream ACP (kiro_translate): runFinished e
+  # runError viram o mesmo evento de resultado do claude.
+  if [[ "$ENGINE" == "claude" || "$ENGINE" == "kiro" ]]; then
     # is_error tem que sair do EVENTO DE RESULTADO, nunca do log inteiro.
     # Com --output-format stream-json o log carrega toda a conversa, e um
     # tool_result de ferramenta que falhou (um grep sem match, um teste
@@ -1760,6 +2018,7 @@ on_exit() {
     state_flush
   fi
   stop_dashboard
+  kiro_home_cleanup
   exit "$code"
 }
 
@@ -1775,6 +2034,8 @@ main() {
   apply_from_override
   state_init
   trap on_exit EXIT INT TERM
+  # Depois do trap: o on_exit e quem apaga o espelho, em qualquer saida.
+  kiro_home_setup
   start_dashboard
 
   local total_phases

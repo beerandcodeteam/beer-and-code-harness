@@ -50,6 +50,7 @@ O `ralph.sh` é um script bash independente — copie ou referencie `scripts/ral
 
 - Engine Codex: `npm install -g @openai/codex` + `OPENAI_API_KEY`
 - Engine Claude: `npm install -g @anthropic-ai/claude-code` + `ANTHROPIC_API_KEY`
+- Engine Kiro: Kiro CLI (`kiro-cli`) com login feito (`kiro-cli login`) + `jq`
 - Raiz de um repositório git com árvore de trabalho **limpa**
 
 ## Comandos
@@ -134,7 +135,7 @@ Regras centrais:
 
 ## `scripts/ralph.sh` — orquestrador de execução
 
-Lê um documento de fases, quebra pelo heading `## Phase N: <título>` e alimenta cada fase a uma sessão **nova** do Codex CLI ou Claude Code, sem interação humana, do início ao fim.
+Lê um documento de fases, quebra pelo heading `## Phase N: <título>` e alimenta cada fase a uma sessão **nova** do Codex CLI, Claude Code ou Kiro CLI, sem interação humana, do início ao fim.
 
 ```bash
 ./scripts/ralph.sh [opções] [caminho-do-arquivo]
@@ -154,10 +155,10 @@ Sem argumento, resolve o input nesta ordem: `.spec/init/project-phases.md` → `
 
 | Gate | Pergunta | Como decide |
 |---|---|---|
-| 0 | O engine terminou de verdade? | claude: `is_error` no JSON de resultado; codex: exit code |
+| 0 | O engine terminou de verdade? | claude: `is_error` no JSON de resultado; kiro: `runFinished`/`runError` do stream; codex: exit code |
 | 1 | A sessão escreveu código? | Assinatura da árvore antes/depois. **Sinal, não veredito** — fase já implementada faz o engine (corretamente) não escrever nada; o sinal alimenta a causa do ciclo de correção |
 | 2 | A suite de testes passa? | Rodada **pelo ralph**, fora da sessão do agente — o agente não pode "mentir verde" |
-| 3 | Cada task está de fato no código? | Sessão verificadora independente, read-only, que emite `TASK <n>: DONE/INCOMPLETE` por task. Roda em toda fase por default (`RALPH_VERIFY=always`); no engine claude usa modelo barato (`sonnet`) |
+| 3 | Cada task está de fato no código? | Sessão verificadora independente, read-only, que emite `TASK <n>: DONE/INCOMPLETE` por task. Roda em toda fase por default (`RALPH_VERIFY=always`); no engine claude usa modelo barato (`sonnet`); no kiro, o default do Kiro ou `RALPH_VERIFY_MODEL` |
 
 Qualquer gate vermelho → **ciclo de correção**: sessão nova recebe a fase inteira + a causa real da falha (nunca "os testes falharam" genérico). Default: 3 ciclos por fase.
 
@@ -173,7 +174,7 @@ Projeto Laravel Sail: a suite roda **dentro do container** (`vendor/bin/sail tes
 
 | Opção | Efeito |
 |---|---|
-| `--engine codex\|claude` | Engine de implementação (default: `codex`) |
+| `--engine codex\|claude\|kiro` | Engine de implementação (default: `codex`) |
 | `--from N` | Começa na fase N (limpa o progresso das fases ≥ N) |
 | `--keep-going` | Continua após fase falhar (cria commit `wip(phase-N)`; default: para) |
 | `--max-cycles N` | Ciclos de correção por fase (default: 3) |
@@ -185,13 +186,24 @@ Projeto Laravel Sail: a suite roda **dentro do container** (`vendor/bin/sail tes
 |---|---|
 | `RALPH_TEST_CMD` | Comando de teste (gate 2) |
 | `RALPH_VERIFY` | Gate 3: `always` (default) \| `auto` (economiza: só quando o gate 2 não basta) \| `off` |
-| `RALPH_VERIFY_MODEL` | Modelo do verificador (default no claude: `sonnet`) |
+| `RALPH_VERIFY_MODEL` | Modelo do verificador (default no claude: `sonnet`; no codex e no kiro, o default do CLI) |
 | `RALPH_MAX_CYCLES` | Ciclos de correção por fase (default: 3) |
 | `RALPH_MAX_LIMIT_WAITS` | Esperas consecutivas por limite de uso, por fase (default: 20) |
 | `RALPH_LIMIT_WAIT_DEFAULT` | Fallback de espera em segundos (default: 1800) |
 | `RALPH_LIMIT_BUFFER` | Segundos extras após o reset (default: 60) |
+| `RALPH_KIRO_ISOLATE` | Engine kiro: `1` (default) isola a sessão do `~/.kiro` global; `0` usa o `~/.kiro` real |
 
 Durante cada sessão, o ralph exporta `RALPH_ENGINE`, `RALPH_PHASE_TITLE`, `RALPH_PHASE_NUM`, `RALPH_PHASE_TOTAL`, `RALPH_PHASE_ATTEMPT` e `RALPH_PHASE_MAX_ATTEMPTS` — úteis para hooks de notificação (ex.: n8n).
+
+### Engine Kiro
+
+`--engine kiro` roda cada sessão com `kiro-cli chat --no-interactive` e a engine do Kiro **fixada em v2** (`--agent-engine v2`; a v3 muda o schema do stream). Diferenças em relação ao claude:
+
+- **Isolamento do `~/.kiro` global.** O Kiro injeta em toda sessão o steering, as skills e as knowledge bases globais do usuário — inclusive de outros projetos —, e um agent config não impede isso. O ralph roda cada sessão num **HOME espelhado**: symlink para cada item do HOME real, menos `~/.kiro`, mais dois agents próprios (`ralph-impl` e `ralph-verify`, este sem escrita nem shell) e uma cópia do `settings/cli.json`, para o modelo default configurado continuar valendo. Git, docker, composer, ssh e npm continuam vendo a configuração real. O espelho é apagado ao sair. `RALPH_KIRO_ISOLATE=0` desliga: sessão no HOME real, com o agent default do Kiro.
+- **Stream traduzido.** O `--output-format stream-json` do Kiro emite eventos ACP com o texto fatiado (`"R"` + `"ALPH-TASK "` + `"1 START"`). O ralph remonta o texto e traduz os eventos com `jq` para o formato que o painel e o gate 0 já leem. O log da fase guarda a tradução; o stream cru fica em `.phases/logs/<fase>.cycle-N.acp.jsonl`.
+- **Sail-guard.** Quando o ralph roda de dentro do harness, o `scripts/sail-guard.sh` entra como hook `preToolUse` do agent de implementação: o Kiro manda ao hook o mesmo JSON que o Claude Code.
+- **Créditos.** A cota do Kiro é mensal: créditos esgotados **abortam** o run na hora, em vez de esperar o reset. Throttling que escapar dos retries internos do Kiro usa a espera padrão.
+- **Verificador.** Sem modelo default, porque os IDs do catálogo do Kiro mudam: usa o default do Kiro ou o seu `chat.defaultModel`. Para economizar, `RALPH_VERIFY_MODEL=claude-haiku-5.5`.
 
 ### Estado e progresso
 
@@ -223,9 +235,9 @@ O ralph publica o estado do run em `.phases/state/` **sempre**, com ou sem `--da
 
 ### De onde vem o progresso por task
 
-Uma fase é **uma** sessão de agente, então o ralph não teria como saber onde a sessão está — a menos que a sessão conte. No engine claude ela conta:
+Uma fase é **uma** sessão de agente, então o ralph não teria como saber onde a sessão está — a menos que a sessão conte. Nos engines claude e kiro ela conta:
 
-A sessão roda com `--output-format stream-json`, que emite eventos linha a linha **enquanto** trabalha. O ralph lê esse stream e reescreve o progresso em `.phases/state/live.tsv`, de quatro fontes, nesta ordem de precedência:
+A sessão roda com `--output-format stream-json`, que emite eventos linha a linha **enquanto** trabalha (no kiro, o stream ACP é traduzido antes — ver [Engine Kiro](#engine-kiro)). O ralph lê esse stream e reescreve o progresso em `.phases/state/live.tsv`, de quatro fontes, nesta ordem de precedência:
 
 1. **Marcadores de texto** (fonte primária). O prompt manda o agente escrever, como linha isolada, `RALPH-TASK <n> START` antes de começar o item *n* e `RALPH-TASK <n> DONE` quando ele estiver pronto. É texto puro: **não depende de ferramenta nenhuma** — e isso é o que importa, porque em sessão headless (`claude -p`) as ferramentas de lista de tarefas simplesmente não existem, mesmo que o agente tente carregá-las com `ToolSearch`.
 2. **Lista de tarefas do agente**, quando a sessão tiver uma (`TaskCreate`/`TaskUpdate` ou `TodoWrite`): as transições `in_progress`/`completed` viram progresso.
@@ -318,7 +330,7 @@ docs/plans/                    planos de hardening internos do harness
 ## Desenvolvimento
 
 ```bash
-scripts/test-ralph.sh        # suite do ralph.sh — binários fake `claude`/`codex`
+scripts/test-ralph.sh        # suite do ralph.sh — binários fake `claude`/`codex`/`kiro-cli`
                              # no PATH, zero rede, zero token; exit 0 = verde
 scripts/test-ralph.sh <caso> # roda um caso específico
 scripts/check-shell.sh       # bash -n em todos os scripts + shellcheck se disponível

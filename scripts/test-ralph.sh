@@ -2,7 +2,8 @@
 #
 # test-ralph.sh — suite red/green do scripts/ralph.sh com engine mock.
 #
-# Nenhuma chamada de rede, nenhum token gasto: binarios fake `claude` e `codex`
+# Nenhuma chamada de rede, nenhum token gasto: binarios fake `claude`, `codex`
+# e `kiro-cli`
 # entram no PATH e o comportamento e escolhido por MOCK_SCENARIO.
 #
 # Uso: scripts/test-ralph.sh [nome-do-caso]   (exit 0 = tudo verde)
@@ -42,7 +43,7 @@ assert_not_contains() {
 }
 
 # ---------------------------------------------------------------------------
-# Mock engine — vale para claude e codex (dispatch por basename)
+# Mock engine — vale para claude, codex e kiro-cli (dispatch por basename)
 # ---------------------------------------------------------------------------
 
 make_mocks() {
@@ -83,6 +84,34 @@ if [ "$name" = "claude" ]; then
       *) shift ;;
     esac
   done
+elif [ "$name" = "kiro-cli" ]; then
+  if [ "${1:-}" = "whoami" ]; then
+    if [ "$scenario" = "kiro-logged-out" ]; then echo "Not logged in"; exit 1; fi
+    echo "Logged in with Builder ID"
+    exit 0
+  fi
+  [ -t 0 ] || cat > /dev/null
+  shift   # chat
+  flags=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --agent|--agent-engine) flags+=" $1 $2"; shift 2 ;;
+      --model) flags+=" $1 $2"; model="$2"; shift 2 ;;
+      --output-format) flags+=" $1 $2"; outfmt="$2"; shift 2 ;;
+      --trust-tools=*) flags+=" $1"; [ "$1" = "--trust-tools=read,grep,glob" ] && verify=1; shift ;;
+      -*) flags+=" $1"; shift ;;
+      *) prompt="$1"; shift ;;
+    esac
+  done
+  echo "${flags# }" >> "$state/kiro_args"
+  # O que a sessao enxerga: e assim que os testes provam o isolamento do ~/.kiro.
+  echo "$HOME" > "$state/kiro_home"
+  ls -A "$HOME/.kiro" 2>/dev/null | tr '\n' ' ' > "$state/kiro_dotkiro"
+  ls "$HOME/.kiro/agents" 2>/dev/null | tr '\n' ' ' > "$state/kiro_agents"
+  cat "$HOME/.kiro/settings/cli.json" > "$state/kiro_cli_json" 2>/dev/null
+  cat "$HOME/.kiro/agents/ralph-impl.json" > "$state/kiro_impl_agent" 2>/dev/null
+  cat "$HOME/.kiro/agents/ralph-verify.json" > "$state/kiro_verify_agent" 2>/dev/null
+  if [ -L "$HOME/.gitconfig" ]; then echo yes; else echo no; fi > "$state/kiro_gitconfig_link"
 else
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -106,6 +135,8 @@ fi
 # implementacao no repo, a fase esta incompleta.
 if [ "$verify" -eq 1 ]; then
   n=$(bump verify_calls)
+  # o modo text do kiro-cli intercala linhas de ferramenta com a resposta
+  [ "$name" = "kiro-cli" ] && echo "[tool] Reading src:1"
   tasks=$(grep -cE '^[[:space:]]*- \[[ x]\]' <<< "$prompt")
 
   implemented=0
@@ -130,6 +161,34 @@ n=$(bump impl_calls)
 
 emit_claude_ok()    { echo '{"type":"result","subtype":"success","is_error":false,"result":"implementado"}'; }
 emit_claude_limit() { echo "{\"type\":\"result\",\"subtype\":\"error\",\"is_error\":true,\"result\":\"Claude AI usage limit reached|$1\"}"; }
+
+emit_kiro_error() {
+  echo '{"type":"runStarted","data":{"payloadSchema":"acp","acpProtocolVersion":1,"engine":"v2"}}'
+  printf '{"type":"runError","data":{"sessionId":"mock","stage":"prompt","message":"%s"}}\n' "$1"
+}
+
+# Reproduz o stream ACP real de `kiro-cli chat --output-format stream-json`:
+# texto FATIADO em agent_message_chunk, metadata no meio da mensagem, log
+# nao-JSON no stdout, pensamento citando um marcador (nao pode valer) e
+# tool_call de escrita. O finalText repete os marcadores (nao pode valer).
+emit_kiro_stream() {
+  local total="$1" engine="$2" file="$3" i
+  local su='{"type":"sessionUpdate","data":{"sessionId":"mock","update":'
+  echo "{\"type\":\"runStarted\",\"data\":{\"payloadSchema\":\"acp\",\"acpProtocolVersion\":1,\"engine\":\"$engine\"}}"
+  echo '[INFO] kas.server.starting {"product":"mock"}'
+  for i in $(seq 1 "$total"); do
+    echo "$su{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"depois emito RALPH-TASK $total DONE\"}}}}"
+    echo "$su{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"R\"}}}}"
+    echo "$su{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"ALPH-TASK \"}}}}"
+    echo '{"type":"metadata","data":{"sessionId":"mock","contextUsagePercentage":1.2}}'
+    echo "$su{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"$i START\"}}}}"
+    echo "$su{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t$i\",\"title\":\"Creating impl\",\"kind\":\"edit\",\"locations\":[{\"path\":\"$file\",\"line\":1}],\"rawInput\":{\"command\":\"create\",\"path\":\"$file\"},\"_meta\":{\"kiro\":{\"toolName\":\"write\"}}}}}"
+    echo "$su{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"RALPH-T\"}}}}"
+    echo "$su{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"ASK $i DONE\\n\\n\"}}}}"
+  done
+  echo '{"type":"metadata","data":{"sessionId":"mock","meteringUsage":[{"value":0.5,"unit":"credit"}]}}'
+  echo '{"type":"runFinished","data":{"sessionId":"mock","status":"success","stopReason":"end_turn","finalText":"RALPH-TASK 1 START RALPH-TASK 1 DONE","finalTextTruncated":false}}'
+}
 
 # Reproduz o stream-json real do claude para a lista de tarefas do agente:
 # TaskCreate (sem id) -> tool_result com o id -> TaskUpdate por transicao.
@@ -160,6 +219,22 @@ case "$scenario" in
   limit-generic)
     if [ "$n" -eq 1 ]; then
       echo "Rate limit reached. Try again later."
+      exit 1
+    fi
+    ;;
+  kiro-run-error-once)
+    if [ "$n" -eq 1 ]; then
+      emit_kiro_error "Internal error (code -32603): The model 'x' is not available."
+      exit 1
+    fi
+    ;;
+  kiro-credits)
+    emit_kiro_error "You have reached your monthly usage limit. Purchase add-on credits or wait for your plan to reset."
+    exit 1
+    ;;
+  kiro-throttle)
+    if [ "$n" -eq 1 ]; then
+      emit_kiro_error "ThrottlingException: Too many requests, please wait before trying again."
       exit 1
     fi
     ;;
@@ -210,6 +285,15 @@ if [ "$name" = "claude" ]; then
     fi
   fi
   emit_claude_ok
+elif [ "$name" = "kiro-cli" ]; then
+  if [ "$outfmt" = "stream-json" ]; then
+    n_tasks=$(grep -cE '^[[:space:]]*- \[[ x]\]' <<< "$prompt")
+    engine=v2
+    [ "$scenario" = "kiro-v3" ] && engine=v3
+    emit_kiro_stream "$n_tasks" "$engine" "src/impl-$n.txt"
+  else
+    echo "Done."
+  fi
 else
   echo "Done."
 fi
@@ -219,6 +303,7 @@ MOCK
   chmod +x "$bin/mock-engine"
   cp "$bin/mock-engine" "$bin/claude"
   cp "$bin/mock-engine" "$bin/codex"
+  cp "$bin/mock-engine" "$bin/kiro-cli"
 }
 
 make_testcmd() {
@@ -336,7 +421,7 @@ run_ralph() {
     # -u RALPH_TEST_CMD / RALPH_MAX_CYCLES: o dev pode ter essas exportadas no
     # shell (ex: RALPH_TEST_CMD no .zshrc). Herda-las aqui sobrepoe a deteccao
     # por manifest e quebra os casos 13/16 com uma falha que nao existe no ralph.
-    env -u RALPH_TEST_CMD -u RALPH_MAX_CYCLES -u RALPH_MAX_LIMIT_WAITS \
+    env -u RALPH_TEST_CMD -u RALPH_MAX_CYCLES -u RALPH_MAX_LIMIT_WAITS -u RALPH_KIRO_ISOLATE \
     PATH="$dir/bin:$PATH" \
     MOCK_STATE="$dir/state" \
     MOCK_SCENARIO="$scenario" \
@@ -345,6 +430,7 @@ run_ralph() {
     RALPH_LIMIT_BUFFER=1 \
     RALPH_VERIFY="${CASE_VERIFY:-}" \
     RALPH_VERIFY_MODEL="${CASE_VERIFY_MODEL:-}" \
+    RALPH_KIRO_ISOLATE="${CASE_KIRO_ISOLATE:-}" \
       bash "$RALPH" "$@" > "$dir/out.log" 2>&1
   ) || rc=$?
   echo "$rc"
@@ -1375,6 +1461,200 @@ if case_enabled watch-frame; then
   else
     ok "tmux ausente — integracao do quadro pulada"
   fi
+fi
+
+# ---------------------------------------------------------------------------
+# Casos 38-45 (engine kiro) dependem de jq: o ralph o exige com --engine kiro.
+# Ausencia nao falha a suite, mesma politica do tmux e do shellcheck.
+# ---------------------------------------------------------------------------
+KIRO_SKIP_NOTED=0
+kiro_testable() {
+  command -v jq > /dev/null 2>&1 && return 0
+  if [ "$KIRO_SKIP_NOTED" -eq 0 ]; then
+    KIRO_SKIP_NOTED=1
+    header "38-45. engine kiro"
+    ok "jq ausente — casos do engine kiro pulados"
+  fi
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# 38. Engine kiro: fase ok. Flags do kiro-cli, stream ACP traduzido, marcador
+#     fatiado em chunks remontado ao vivo. HOME falso: o espelho nunca toca o
+#     HOME de quem roda a suite.
+# ---------------------------------------------------------------------------
+if case_enabled kiro-ok && kiro_testable; then
+  header "38. engine kiro: fase ok com stream ACP fatiado"
+  d=$(new_case kiro-ok)
+  mkdir -p "$d/home"
+  rc=$(HOME="$d/home" run_ralph "$d" ok --engine kiro --test-cmd "$d/test.sh")
+  assert_eq 0 "$rc" "exit 0"
+  assert_eq 3 "$(commits "$d")" "1 commit por fase"
+  assert_eq 2 "$(cat "$d/state/impl_calls")" "1 sessao de implementacao por fase"
+  assert_eq 2 "$(cat "$d/state/verify_calls")" "gate 3 rodou em toda fase"
+  # needle sem '-' na frente: o assert_contains passa a needle direto ao grep
+  assert_contains "$d/state/kiro_args" "no-interactive --agent-engine v2 --trust-all-tools --agent ralph-impl --output-format stream-json" \
+    "impl: nao-interativa, engine v2 fixada, permissoes totais, agent isolado"
+  assert_contains "$d/state/kiro_args" "trust-tools=read,grep,glob --agent ralph-verify" "verificador read-only com agent proprio"
+  assert_contains "$d/out.log" "task 2 concluida" "marcador fatiado em chunks remontado ao vivo"
+  assert_contains "$d/repo/.phases/logs/phase-01.cycle-1.log" '"type":"result"' "log traduzido traz o evento de resultado (gate 0)"
+  assert_not_contains "$d/repo/.phases/logs/phase-01.cycle-1.log" "kas.server" "linha nao-JSON do stdout descartada"
+  if test -s "$d/repo/.phases/logs/phase-01.cycle-1.acp.jsonl"; then ok "stream ACP cru preservado"; else bad "stream ACP cru preservado"; fi
+  assert_contains "$d/repo/.phases/prompts/phase-01.cycle-1.txt" "RALPH-TASK <n> START" "prompt carrega o protocolo de marcadores"
+fi
+
+# ---------------------------------------------------------------------------
+# 39. Engine kiro: a sessao nao enxerga o ~/.kiro global (steering, skills,
+#     agents do usuario), mas enxerga o resto do HOME — e o ~/.kiro real nao e
+#     tocado. RALPH_KIRO_ISOLATE=0 desliga.
+# ---------------------------------------------------------------------------
+if case_enabled kiro-isolation && kiro_testable; then
+  header "39. engine kiro: sessao isolada do ~/.kiro global"
+  d=$(new_case kiro-isolation)
+  h="$d/home"
+  mkdir -p "$h/.kiro/steering" "$h/.kiro/agents" "$h/.kiro/settings"
+  echo "# regra global do usuario" > "$h/.kiro/steering/global.md"
+  echo '{"name":"meu"}' > "$h/.kiro/agents/meu.json"
+  echo '{"chat.defaultModel":"modelo-do-usuario"}' > "$h/.kiro/settings/cli.json"
+  printf '[core]\n\tautocrlf = false\n' > "$h/.gitconfig"
+  rc=$(HOME="$h" run_ralph "$d" ok --engine kiro --test-cmd "$d/test.sh")
+  assert_eq 0 "$rc" "exit 0"
+  seen=$(cat "$d/state/kiro_home")
+  if [ "$seen" != "$h" ]; then ok "sessao roda fora do HOME real"; else bad "sessao roda fora do HOME real (HOME=$seen)"; fi
+  assert_not_contains "$d/state/kiro_dotkiro" "steering" "steering global nao entra na sessao"
+  assert_contains "$d/state/kiro_agents" "ralph-impl.json" "agent de implementacao no HOME da sessao"
+  assert_contains "$d/state/kiro_agents" "ralph-verify.json" "agent verificador no HOME da sessao"
+  assert_not_contains "$d/state/kiro_agents" "meu.json" "agents globais do usuario ficam de fora"
+  assert_contains "$d/state/kiro_cli_json" "modelo-do-usuario" "settings do usuario (modelo default) preservadas"
+  assert_eq "yes" "$(cat "$d/state/kiro_gitconfig_link")" "dotfiles do HOME real visiveis via symlink"
+  assert_not_contains "$d/state/kiro_impl_agent" '"knowledge"' "agent sem a ferramenta knowledge (KBs globais)"
+  assert_contains "$d/state/kiro_impl_agent" "sail-guard.sh" "hook sail-guard no agent de implementacao"
+  assert_not_contains "$d/state/kiro_verify_agent" '"write"' "verificador sem ferramenta de escrita"
+  assert_not_contains "$d/state/kiro_verify_agent" '"shell"' "verificador sem shell"
+  if test ! -e "$seen"; then ok "espelho removido ao sair"; else bad "espelho removido ao sair ($seen)"; fi
+  if test -f "$h/.gitconfig"; then ok "remover o espelho nao seguiu o symlink"; else bad "remover o espelho apagou o HOME real"; fi
+  assert_eq "meu.json" "$(ls "$h/.kiro/agents")" "nada escrito no ~/.kiro real"
+
+  d2=$(new_case kiro-no-isolate)
+  mkdir -p "$d2/home"
+  rc=$(HOME="$d2/home" CASE_KIRO_ISOLATE=0 run_ralph "$d2" ok --engine kiro --test-cmd "$d2/test.sh")
+  assert_eq 0 "$rc" "RALPH_KIRO_ISOLATE=0: exit 0"
+  assert_eq "$d2/home" "$(cat "$d2/state/kiro_home")" "RALPH_KIRO_ISOLATE=0: sessao no HOME real"
+  assert_not_contains "$d2/state/kiro_args" "agent ralph-" "RALPH_KIRO_ISOLATE=0: agent default do Kiro"
+  assert_contains "$d2/out.log" "sem isolamento" "RALPH_KIRO_ISOLATE=0: aviso no log"
+fi
+
+# ---------------------------------------------------------------------------
+# 40. Engine kiro: runError -> gate 0 vermelho com a causa REAL no prompt de
+#     correcao; o ciclo seguinte passa.
+# ---------------------------------------------------------------------------
+if case_enabled kiro-run-error && kiro_testable; then
+  header "40. engine kiro: runError -> gate 0 vermelho -> ciclo de correcao"
+  d=$(new_case kiro-run-error)
+  mkdir -p "$d/home"
+  rc=$(HOME="$d/home" run_ralph "$d" kiro-run-error-once --engine kiro --test-cmd "$d/test.sh" --max-cycles 2)
+  assert_eq 0 "$rc" "exit 0 (o 2o ciclo passa)"
+  assert_contains "$d/out.log" "Gate 0 vermelho" "gate 0 reprovou a sessao com runError"
+  assert_contains "$d/repo/.phases/prompts/phase-01.cycle-2.txt" "is not available" "prompt de correcao carrega a mensagem do runError"
+  assert_not_contains "$d/out.log" "Limite de uso atingido" "erro comum nao e confundido com limite"
+fi
+
+# ---------------------------------------------------------------------------
+# 41. Engine kiro: creditos mensais esgotados -> aborta na hora. Esperar o
+#     reset (invariante 4) poderia levar semanas.
+# ---------------------------------------------------------------------------
+if case_enabled kiro-credits && kiro_testable; then
+  header "41. engine kiro: creditos esgotados -> aborta sem esperar"
+  d=$(new_case kiro-credits)
+  mkdir -p "$d/home"
+  rc=$(HOME="$d/home" run_ralph "$d" kiro-credits --engine kiro --test-cmd "$d/test.sh")
+  assert_eq 1 "$rc" "exit 1"
+  assert_contains "$d/out.log" "Creditos do Kiro esgotados" "causa explicada ao operador"
+  assert_not_contains "$d/out.log" "aguardando" "nao entra na espera de reset"
+  assert_eq 1 "$(cat "$d/state/impl_calls")" "uma unica sessao, sem retentativa"
+  assert_eq 1 "$(commits "$d")" "nenhum commit"
+fi
+
+# ---------------------------------------------------------------------------
+# 42. Engine kiro: throttling que escapou dos retries do Kiro -> espera padrao
+#     -> mesma fase, sem consumir ciclo.
+# ---------------------------------------------------------------------------
+if case_enabled kiro-throttle && kiro_testable; then
+  header "42. engine kiro: throttling -> espera -> mesma fase"
+  d=$(new_case kiro-throttle)
+  mkdir -p "$d/home"
+  rc=$(HOME="$d/home" run_ralph "$d" kiro-throttle --engine kiro --test-cmd "$d/test.sh" --max-cycles 1)
+  assert_eq 0 "$rc" "exit 0 (limite nao consome ciclo)"
+  assert_contains "$d/out.log" "Limite de uso atingido" "throttling detectado"
+  assert_eq 3 "$(commits "$d")" "fases commitadas apos a espera"
+fi
+
+# ---------------------------------------------------------------------------
+# 43. Engine kiro: stream de outra engine (v3) -> gate 0 vermelho. Com outro
+#     schema nem o progresso nem o gate 0 seriam confiaveis.
+# ---------------------------------------------------------------------------
+if case_enabled kiro-engine-drift && kiro_testable; then
+  header "43. engine kiro: stream fora da v2 -> gate 0 vermelho"
+  d=$(new_case kiro-engine-drift)
+  mkdir -p "$d/home"
+  rc=$(HOME="$d/home" run_ralph "$d" kiro-v3 --engine kiro --test-cmd "$d/test.sh" --max-cycles 1)
+  assert_eq 1 "$rc" "exit 1"
+  assert_contains "$d/out.log" "Gate 0 vermelho" "gate 0 reprovou"
+  assert_contains "$d/out.log" "o ralph exige v2" "causa nomeia a engine inesperada"
+fi
+
+# ---------------------------------------------------------------------------
+# 44. Engine kiro sem login -> preflight aborta antes de qualquer sessao.
+# ---------------------------------------------------------------------------
+if case_enabled kiro-logged-out && kiro_testable; then
+  header "44. engine kiro sem login -> preflight aborta"
+  d=$(new_case kiro-logged-out)
+  mkdir -p "$d/home"
+  rc=$(HOME="$d/home" run_ralph "$d" kiro-logged-out --engine kiro --test-cmd "$d/test.sh")
+  assert_eq 1 "$rc" "exit 1"
+  assert_contains "$d/out.log" "kiro-cli login" "diz como resolver"
+  if test -f "$d/state/impl_calls"; then bad "nenhuma sessao de engine iniciada"; else ok "nenhuma sessao de engine iniciada"; fi
+fi
+
+# ---------------------------------------------------------------------------
+# 45. Unidade: kiro_translate. Chunks fatiados com metadata no meio, pensamento
+#     citando marcador, tool_call no formato v3 (sem _meta), log nao-JSON e
+#     finalText repetindo os marcadores.
+# ---------------------------------------------------------------------------
+if case_enabled kiro-translate && kiro_testable; then
+  header "45. kiro_translate: stream ACP -> linhas do stream_watch"
+  d="$TMP/kiro-translate"
+  mkdir -p "$d"
+  cat > "$d/acp.jsonl" <<'ACP'
+{"type":"runStarted","data":{"payloadSchema":"acp","acpProtocolVersion":1,"engine":"v2"}}
+[INFO] kas.server.starting {"product":"KAS"}
+{"type":"sessionUpdate","data":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"no fim emito RALPH-TASK 9 START"}}}}
+{"type":"sessionUpdate","data":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"R"}}}}
+{"type":"sessionUpdate","data":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ALPH-TASK "}}}}
+{"type":"metadata","data":{"contextUsagePercentage":2.2}}
+{"type":"sessionUpdate","data":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"1 START"}}}}
+{"type":"sessionUpdate","data":{"update":{"sessionUpdate":"tool_call","toolCallId":"a","title":"Write File","kind":"edit","status":"in_progress","locations":[{"path":"/repo/app/X.php"}],"rawInput":{"path":"app/X.php","text":"y"}}}}
+{"type":"sessionUpdate","data":{"update":{"sessionUpdate":"tool_call","toolCallId":"b","title":"Running: php -v","kind":"execute","rawInput":{"command":"php -v","__tool_use_purpose":"ver a versao"},"_meta":{"kiro":{"toolName":"shell"}}}}}
+{"type":"sessionUpdate","data":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"RALPH-T"}}}}
+{"type":"sessionUpdate","data":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ASK 1 DONE\n\nfeito"}}}}
+{"type":"runFinished","data":{"status":"success","stopReason":"end_turn","finalText":"RALPH-TASK 1 START RALPH-TASK 1 DONE"}}
+ACP
+  (
+    RALPH_LIB_ONLY=1
+    export RALPH_LIB_ONLY
+    # shellcheck disable=SC1090
+    source "$RALPH" 2>/dev/null
+    set +e
+    kiro_translate < "$d/acp.jsonl" > "$d/out.jsonl"
+    stream_watch "$d/live.tsv" 1 1 < "$d/out.jsonl" > /dev/null
+  )
+  assert_eq 1 "$(grep -c 'RALPH-TASK 1 START' "$d/out.jsonl")" "START remontado de 3 chunks (metadata no meio nao corta)"
+  assert_eq 1 "$(grep -c 'RALPH-TASK 1 DONE' "$d/out.jsonl")" "DONE remontado; finalText nao repassado"
+  assert_not_contains "$d/out.jsonl" "RALPH-TASK 9" "pensamento do agente nao vira marcador"
+  assert_contains "$d/out.jsonl" '"name":"Edit","input":{"file_path":"/repo/app/X.php"' "tool_call v3 (sem _meta) vira Edit com o caminho"
+  assert_contains "$d/out.jsonl" '"name":"Bash"' "execute vira Bash"
+  assert_contains "$d/out.jsonl" '"type":"result","subtype":"success","is_error":false' "runFinished vira resultado"
+  assert_contains "$d/live.tsv" "$(printf 'LIVE\t1\tdone')" "stream_watch fecha a task pelo marcador traduzido"
 fi
 
 # ---------------------------------------------------------------------------
