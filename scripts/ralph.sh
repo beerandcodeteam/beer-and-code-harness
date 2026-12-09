@@ -1559,7 +1559,9 @@ kiro_credits_exhausted() {
   local result_line
   result_line=$(grep -F '"type":"result"' "$1" 2>/dev/null | tail -n 1 || true)
   grep -qF '"is_error":true' <<< "$result_line" || return 1
-  grep -qiE 'monthly (request |usage )?limit|out of credits|(insufficient|no more) credits|credits? (are |have been )?(exhausted|depleted|used up)|(reached|exceeded) (your|the) (monthly )?(usage |credit )?limit' <<< "$result_line"
+  # MonthlyLimitReached (error kind) e MONTHLY_REQUEST_COUNT (motivo): strings do
+  # binario kiro-cli-chat 2.28; a mensagem ao usuario e "Monthly request limit reached".
+  grep -qiE 'monthly_?limit_?reached|monthly_request_count|monthly (request |usage )?limit|out of credits|(insufficient|no more) credits|credits? (are |have been )?(exhausted|depleted|used up)|(reached|exceeded) (your|the) (monthly )?(usage |credit )?limit' <<< "$result_line"
 }
 
 # ---------------------------------------------------------------------------

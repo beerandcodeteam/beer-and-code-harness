@@ -238,6 +238,16 @@ case "$scenario" in
       exit 1
     fi
     ;;
+  kiro-error-msg)
+    emit_kiro_error "$MOCK_KIRO_ERR"
+    exit 1
+    ;;
+  kiro-error-msg-once)
+    if [ "$n" -eq 1 ]; then
+      emit_kiro_error "$MOCK_KIRO_ERR"
+      exit 1
+    fi
+    ;;
 esac
 
 # stall-after-red: escreve no 1o ciclo (teste vermelho), depois trava sem
@@ -1712,6 +1722,34 @@ if case_enabled verify-evidencia-gate2; then
   assert_eq 0 "$rc" "sem comando de teste: exit 0"
   assert_contains "$d/out.log" "Gate 2 DESABILITADO" "sem comando de teste: gate 2 desligado"
   assert_not_contains "$d/repo/.phases/prompts/phase-01.verify-1.txt" "Evidencia do gate 2" "sem gate 2: nao inventa evidencia"
+fi
+
+# ---------------------------------------------------------------------------
+# 48. Engine kiro: cota mensal pelas strings do proprio binario
+#     kiro-cli-chat 2.28 (strings do binario, sem esgotamento real): a mensagem
+#     "Monthly request limit reached", o error kind MonthlyLimitReached e o
+#     motivo MONTHLY_REQUEST_COUNT. So os tokens vem do binario; o texto em volta
+#     e do teste. "Kiro rate limit reached" e throttling: espera e retenta.
+# ---------------------------------------------------------------------------
+if case_enabled kiro-credits-binario && kiro_testable; then
+  header "48. engine kiro: cota mensal com as strings reais do binario"
+  i=0
+  for msg in "Monthly request limit reached" "MonthlyLimitReached" "request rejected (reason: MONTHLY_REQUEST_COUNT)"; do
+    i=$((i + 1))
+    d=$(new_case "kiro-credits-binario-$i")
+    mkdir -p "$d/home"
+    rc=$(HOME="$d/home" MOCK_KIRO_ERR="$msg" run_ralph "$d" kiro-error-msg --engine kiro --test-cmd "$d/test.sh")
+    assert_eq 1 "$rc" "'$msg': exit 1"
+    assert_contains "$d/out.log" "Creditos do Kiro esgotados" "'$msg': aborta como cota esgotada"
+    assert_eq 1 "$(cat "$d/state/impl_calls")" "'$msg': sem retentativa"
+  done
+
+  d=$(new_case kiro-rate-limit-binario)
+  mkdir -p "$d/home"
+  rc=$(HOME="$d/home" MOCK_KIRO_ERR="Kiro rate limit reached" run_ralph "$d" kiro-error-msg-once --engine kiro --test-cmd "$d/test.sh" --max-cycles 1)
+  assert_eq 0 "$rc" "'Kiro rate limit reached': exit 0 (throttling, nao cota)"
+  assert_contains "$d/out.log" "Limite de uso atingido" "'Kiro rate limit reached': espera e retenta"
+  assert_not_contains "$d/out.log" "Creditos do Kiro esgotados" "'Kiro rate limit reached': nao aborta o run"
 fi
 
 # ---------------------------------------------------------------------------
