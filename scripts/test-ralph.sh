@@ -123,6 +123,8 @@ if grep -q '^RALPH_SECURITY_ANALYZE' <<< "$prompt"; then
     sec-confirmed|sec-verify-rejects-finding) poc_exit=0 ;;
     sec-suspect) poc_exit=3 ;;
     sec-poc-broken-once) if [ "$n" -eq 1 ]; then poc_exit=2; else poc_exit=0; fi ;;
+    sec-poc-persona) poc_exit=0 ;;
+    sec-poc-shell-error) if [ "$n" -eq 1 ]; then poc_exit=3; else poc_exit=0; fi ;;
   esac
 
   {
@@ -150,6 +152,14 @@ if grep -q '^RALPH_SECURITY_ANALYZE' <<< "$prompt"; then
     if [ "$poc_exit" = "2" ]; then marker="POC-QUEBRADO curl: (6) Could not resolve host"
     else marker="GET /orders/2 -> 200 MOCK-EVIDENCIA"; fi
     printf '#!/bin/sh\n# ralph-poc-in: runner\necho "%s"\nexit %s\n' "$marker" "$poc_exit" > "$audit/poc/E001.sh"
+    # personas vem do ambiente (set -u: variavel ausente aborta o shell)
+    if [ "$scenario" = "sec-poc-persona" ]; then
+      printf '#!/bin/sh\nset -u\necho "login como $PERSONA_A_EMAIL MOCK-EVIDENCIA"\nexit 0\n' > "$audit/poc/E001.sh"
+    fi
+    # o caso juice-shop: variavel inexistente dentro de $(...), login "falha", exit 3
+    if [ "$scenario" = "sec-poc-shell-error" ] && [ "$n" -eq 1 ]; then
+      printf '#!/bin/sh\nset -u\nT=$(echo "$PERSONA_INEXISTENTE")\necho "login falhou"\nexit 3\n' > "$audit/poc/E001.sh"
+    fi
   fi
 
   if [ "$name" = "claude" ]; then
@@ -877,7 +887,8 @@ case "${1:-}" in
     svc=runner
     if [ "${1:-}" = "--in" ]; then svc="${2:-}"; shift 2; fi
     echo "exec $svc $(basename "${1:-}")" >> "$st/sandbox_order"
-    sh "$1" < /dev/null
+    cp -- "$1" "$st/last_exec_script" 2>/dev/null || true
+    SANDBOX_PERSONAS="$(cd "$(dirname "$0")" && pwd)/personas.env" sh "$1" < /dev/null
     exit $?
     ;;
   *) exit 0 ;;
@@ -952,7 +963,7 @@ if case_enabled sec-confirmed; then
   assert_eq 0 "$rc" "exit 0 (achado nao e falha)"
   assert_contains "$A/results/phase-02.tsv" $'E001\tCONFIRMED\tevidence/E001.cycle-1.log\t' "E001 CONFIRMED com evidencia"
   assert_contains "$A/evidence/E001.cycle-1.log" "MOCK-EVIDENCIA" "evidencia gravada pelo ralph"
-  assert_eq $'reset\nexec runner E001.sh\nreset' "$(cat "$d/state/sandbox_order" 2>/dev/null)" "reset antes do exec e reset final"
+  assert_eq $'reset\nexec runner ralph-poc-E001\nreset' "$(sed 's/^\(exec runner ralph-poc-E001\)\..*$/\1/' "$d/state/sandbox_order" 2>/dev/null)" "reset antes do exec (PoC empacotado) e reset final"
   assert_contains "$d/state/sec_verify_prompt_2" "MOCK-EVIDENCIA" "verificador recebeu a evidencia do PoC"
   assert_contains "$d/out.log" "1 confirmados" "placar de achados no relatorio"
   assert_contains "$d/out.log" "CONFIRMED  high" "tabela de achados com severidade"
@@ -987,6 +998,34 @@ if case_enabled sec-poc-broken-once; then
   assert_contains "$d/repo/.phases/prompts/phase-02.cycle-2.txt" "exit 2" "prompt de correcao carrega o exit do PoC"
   assert_contains "$A/results/phase-02.tsv" $'E001\tCONFIRMED\tevidence/E001.cycle-2.log\t' "final CONFIRMED com a evidencia do ciclo 2"
   test -f "$A/evidence/E001.cycle-1.log" && ok "evidencia do ciclo 1 preservada" || bad "evidencia do ciclo 1 preservada"
+fi
+
+# ---------------------------------------------------------------------------
+# S4b. PoC le PERSONA_* do ambiente (personas.env carregado pelo ralph)
+# ---------------------------------------------------------------------------
+if case_enabled sec-poc-persona; then
+  header "S4b. security: personas.env no ambiente do PoC"
+  d=$(new_sec_case sec-poc-persona); A=$(audit_of "$d")
+  rc=$(run_ralph "$d" sec-poc-persona --engine claude --profile security)
+  assert_eq 0 "$rc" "exit 0"
+  assert_contains "$A/evidence/E001.cycle-1.log" "login como a@sandbox.test" "PoC viu PERSONA_A_EMAIL"
+  assert_contains "$A/results/phase-02.tsv" $'E001\tCONFIRMED\t' "E001 CONFIRMED"
+  assert_eq 4 "$(grep -c '' "$d/state/last_exec_script")" "wrapper troca o shebang: mesma contagem de linhas"
+  assert_eq 0 "$(ls "${TMPDIR:-/tmp}"/ralph-poc-E001.* 2>/dev/null | grep -c . || true)" "temporario do PoC removido"
+fi
+
+# ---------------------------------------------------------------------------
+# S4c. exit 3 com erro de shell -> quebrado (nao SUSPECT), ciclo de correcao
+# ---------------------------------------------------------------------------
+if case_enabled sec-poc-shell-error; then
+  header "S4c. security: exit 3 com erro de shell -> PoC quebrado"
+  d=$(new_sec_case sec-poc-shell-error); A=$(audit_of "$d")
+  rc=$(run_ralph "$d" sec-poc-shell-error --engine claude --profile security --max-cycles 2)
+  assert_eq 0 "$rc" "exit 0"
+  assert_contains "$d/out.log" "exit 3 com erro de shell" "reclassificado como quebrado"
+  assert_contains "$d/out.log" "Gate 2 vermelho" "gate 2 vermelho no ciclo 1"
+  assert_contains "$d/repo/.phases/prompts/phase-02.cycle-2.txt" "PERSONA_INEXISTENTE" "prompt de correcao carrega o diagnostico"
+  assert_contains "$A/results/phase-02.tsv" $'E001\tCONFIRMED\tevidence/E001.cycle-2.log\t' "CONFIRMED depois da correcao"
 fi
 
 # ---------------------------------------------------------------------------

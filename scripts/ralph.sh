@@ -130,7 +130,8 @@
 #   de sandbox/ (mesmo algoritmo do check-sandbox.sh) e "sandbox.sh health" ok.
 #   Gates: 0 engine terminou · 1 analise integra (arvore intocada — senao aborta
 #   o run inteiro — e findings no formato) · 2 PoCs (reset antes de cada um e no
-#   fim; exit 0 = CONFIRMED, 3 = SUSPECT, outro = PoC quebrado) · 3 verificador
+#   fim; personas.env carregado no ambiente do PoC; exit 0 = CONFIRMED, 3 =
+#   SUSPECT, 3 com erro de shell na saida ou outro = PoC quebrado) · 3 verificador
 #   (modelo default sonnet no claude). Achado nao e falha: exit 0 se todas as
 #   fases fecharam, com ou sem achados.
 #
@@ -2592,15 +2593,19 @@ Regras do formato:
 - poc: so em FINDING, sempre poc/<ID>.sh, e o arquivo $AUDIT_DIR/poc/<ID>.sh tem de existir
 
 ## Contrato do PoC ($AUDIT_DIR/poc/<ID>.sh)
-- POSIX sh. Roda no container runner do sandbox (curl, jq, websocat), com as variaveis de
-  personas.env e SANDBOX_BASE_URL ja no ambiente
+- POSIX sh. Roda no container runner do sandbox (curl, jq, websocat). O ralph carrega as
+  variaveis de personas.env (PERSONA_*, nomes exatos no SANDBOX.md) no ambiente antes do
+  script; SANDBOX_BASE_URL tambem ja vem definida
 - entradas cli/job/schedule: a primeira linha apos o shebang pode ser
       # ralph-poc-in: app
   para rodar no container da aplicacao (default: runner; aceitos: runner | app)
 - idempotente a partir do estado semeado: o ralph reseta o sandbox antes de cada PoC; nao
   dependa de ordem entre PoCs nem de estado deixado por outro
 - saida: exit 0 = vulnerabilidade reproduzida, imprimindo a evidencia (requisicao + trecho
-  relevante da resposta); exit 3 = nao reproduziu; qualquer outro exit = PoC quebrado
+  relevante da resposta); exit 3 = a requisicao de ataque chegou a aplicacao e a defesa
+  resistiu; qualquer outro exit = PoC quebrado. Falha de preparacao (login da persona,
+  variavel ausente, dado semeado que nao existe) sai com exit 2, nunca 3: um 3 que nao
+  testou nada esconde a vulnerabilidade. exit 3 com erro de shell na saida conta como quebrado
 - so personas descritas no SANDBOX.md; nenhum host fora do sandbox; timeout de ${POC_TIMEOUT}s
 FMT
 
@@ -2788,6 +2793,31 @@ sec_poc_service() {
   return 0
 }
 
+# O contrato do PoC promete as variaveis de personas.env no ambiente; o
+# sandbox.sh so entrega o caminho (SANDBOX_PERSONAS, contrato S6). O ralph
+# cumpre a promessa: copia o PoC para um temporario com a carga das personas
+# no lugar do shebang (mesma contagem de linhas: o diagnostico do shell aponta
+# a linha certa do poc/<ID>.sh). Ecoa o caminho do temporario
+# (ralph-poc-<ID>.XXXXXX: o log do sandbox continua dizendo qual PoC rodou).
+sec_poc_wrap() {
+  local src="$1" tmp id
+  id=$(basename "$src" .sh)
+  tmp=$(mktemp "${TMPDIR:-/tmp}/ralph-poc-$id.XXXXXX") || return 1
+  {
+    printf '%s\n' 'set -a; if [ -n "${SANDBOX_PERSONAS:-}" ] && [ -r "$SANDBOX_PERSONAS" ]; then . "$SANDBOX_PERSONAS"; fi; set +a'
+    awk 'NR == 1 && /^#!/ { next } { print }' "$src"
+  } > "$tmp" || { rm -f -- "$tmp"; return 1; }
+  printf '%s' "$tmp"
+}
+
+# Diagnosticos do shell (dash, busybox, bash) na saida de um PoC: o script
+# morreu antes de testar a aplicacao (variavel nao definida, comando
+# inexistente, sintaxe). Ate 5 linhas; vazio = nenhum.
+sec_poc_shell_errors() {
+  grep -E ':( line)? [0-9]+: .*(parameter not set|parameter null or not set|unbound variable|not found|[Ss]yntax error)' -- "$1" 2>/dev/null \
+    | head -n 5 || true
+}
+
 # Gate 1 (b) — findings/phase-NN.md existe e obedece ao formato. Preenche os
 # F_* por ID. VEREDITO: vermelho vira ciclo de correcao com a lista de erros.
 sec_gate1_findings() {
@@ -2909,7 +2939,7 @@ sandbox_reset() {
 # 2 = sandbox quebrado (RUN_ABORT: nao e culpa da fase).
 sec_gate2_pocs() {
   local cycle="$1"
-  local id svc evid rc broken=""
+  local id svc evid rc wrapped shdiag broken=""
   POC_IDS=(); POC_EXIT=(); POC_EVID=()
 
   for id in "${SEC_IDS[@]}"; do
@@ -2928,10 +2958,28 @@ sec_gate2_pocs() {
     state_meta activity "sandbox: PoC $id (--in $svc)"
     log "Gate 2 — PoC $id no sandbox (--in $svc, timeout ${POC_TIMEOUT}s)"
 
+    if ! wrapped=$(sec_poc_wrap "$AUDIT_DIR/poc/$id.sh"); then
+      RUN_ABORT=1
+      RUN_ABORT_MSG="nao consegui copiar poc/$id.sh para um temporario (mktemp) — verifique \$TMPDIR"
+      return 2
+    fi
     rc=0
-    timeout -k 10 "$POC_TIMEOUT" bash "$SANDBOX_SH" exec --in "$svc" "$AUDIT_DIR/poc/$id.sh" \
+    timeout -k 10 "$POC_TIMEOUT" bash "$SANDBOX_SH" exec --in "$svc" "$wrapped" \
       < /dev/null > "$evid" 2>&1 || rc=$?
+    rm -f -- "$wrapped"
     POC_IDS+=("$id"); POC_EXIT[$id]="$rc"; POC_EVID[$id]="$evid"
+
+    # exit 3 so vale quando o ataque chegou a aplicacao. Com diagnostico do
+    # shell na saida o script morreu antes (ex: PERSONA_* nao definida e login
+    # falhou) — aceitar como SUSPECT esconderia a vulnerabilidade.
+    shdiag=""
+    [ "$rc" -eq 3 ] && shdiag=$(sec_poc_shell_errors "$evid")
+    if [ -n "$shdiag" ]; then
+      POC_EXIT[$id]=2
+      warn "  $id: exit 3 com erro de shell — PoC quebrado (morreu antes de testar)"
+      broken+=$'\n'"--- poc/$id.sh: exit 3, mas o shell abortou antes do teste (exit 3 so vale quando a requisicao de ataque chegou e a defesa resistiu; falha de preparacao e exit 2). Diagnostico: ---"$'\n'"$shdiag"$'\n'"--- ultimas linhas da saida ($evid) ---"$'\n'"$(tail -n 40 "$evid")"
+      continue
+    fi
 
     case "$rc" in
       0) success "  $id: reproduziu (exit 0) — CONFIRMED" ;;

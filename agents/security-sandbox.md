@@ -55,7 +55,7 @@ Run from the repository root — `bash .spec/security/sandbox/sandbox.sh <subcom
 - `health` — exit 0 iff the application answers inside the sandbox network, probed from the `runner` container.
 - `reset` — restore the pristine snapshot: database, writable storage, cache, sessions, queues. Exit 0 only when pristine and healthy.
 - `fingerprint` — print ONE line: a hash of the pristine-relevant state (database content + writable storage listing). Diagnostics go to stderr.
-- `exec [--in runner|app] <script>` — run a host-side script file inside the given container (default `runner`). stdin closed, stdout/stderr passed through, exit code propagated. The script receives `SANDBOX_BASE_URL` (in-network URL of the application) and `SANDBOX_PERSONAS` (path, inside the container, of `personas.env` mounted read-only). `--in app` exists for entry kinds not reachable over HTTP (console commands, jobs, schedules).
+- `exec [--in runner|app] <script>` — run a host-side script file inside the given container (default `runner`). stdin closed, stdout/stderr passed through, exit code propagated. The script receives `SANDBOX_BASE_URL` (in-network URL of the application) and `SANDBOX_PERSONAS` (path, inside the container, of `personas.env` mounted read-only). `exec` does not load `personas.env` into the environment — keep it that way: ralph prepends that load to every PoC it runs, and the self-test loads it itself. `--in app` exists for entry kinds not reachable over HTTP (console commands, jobs, schedules).
 - `status` — print `running` (the project has a running container) or `stopped`.
 - `down` — stop and remove containers, networks and volumes of the sandbox Compose project only; empty `.state/`.
 
