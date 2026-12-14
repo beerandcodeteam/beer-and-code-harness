@@ -36,7 +36,7 @@ Computed by `check-triage.sh collect` from the audit results and `DECISIONS.tsv`
 | Step | Who | Artifact |
 |---|---|---|
 | §2 | router (`check-triage.sh collect`) | `.spec/security/triage/inventory.tsv` |
-| §3 | `bc-harness:security-triage` (report) + gate `report` | `.spec/security/REPORT.md` |
+| §3 | `bc-harness:security-triage` (report, returned as text) → router writes it verbatim + gate `report` | `.spec/security/REPORT.md` |
 | §4 | router + developer | **CP3** — `.spec/security/triage/answers.tsv` → `.spec/security/DECISIONS.tsv` (gate `decisions`) |
 | §5 | `bc-harness:security-fixplan` + gate `fixes` | `.spec/security/FIXES.md` |
 
@@ -124,13 +124,13 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/check-triage.sh" collect .spec/security
 
 **Input** (paths + short prose, see Handoff budget): `mode: report`, `lang`, the collect `SUMMARY` line, `.spec/security/triage/inventory.tsv`, the audit context paths that exist, the developer context from `$ARGUMENTS`.
 
-**Verify on disk** (yourself, Bash):
+**Write the returned report** (yourself). Claude Code refuses report files written by a subagent (`Subagents should return findings as text, not write report files`), so the agent returns `REPORT.md` in its final response, between a line `<<<REPORT.md` and a line `REPORT.md>>>`. Take every line strictly between the two markers and write them, unchanged, to `.spec/security/REPORT.md` with Write — no reformatting, no fixes, no fence, a final newline. You are the scribe, not an author: the content is the agent's and the gate judges it. Then verify on disk (Bash):
 
 ```bash
 test -f .spec/security/REPORT.md && head -1 .spec/security/REPORT.md | grep -q '^# Security Report: '
 ```
 
-A failure → re-delegate once with the failing check; still failing → stop and report. The agent returned `precondition_failed:` → stop and report it verbatim.
+Markers missing, empty between them, or the check failing → re-delegate once saying which; still failing → stop and report. The agent returned `precondition_failed:` → stop and report it verbatim.
 
 **Gate:**
 
@@ -140,8 +140,8 @@ bash "${CLAUDE_PLUGIN_ROOT}/scripts/check-triage.sh" report .spec/security
 
 The gate validates the stamp against the current inventory, that every `new`/`revalidate`/`pending-fix` finding sits in exactly one root cause and nothing else does, the numbering and the severity order, the recomputed confidence, the OWASP union, every mandatory field, the evidence paths, the inherited decisions (each with its previous decision) and the resolved list against the inventory — `Nenhuma.` / `Nenhum.` when empty — and the seven sections, `## Resumo`, `## Dependências`, `## Limites` and `## Checklist manual` not empty. `## Dependências` cites the advisory item's current ID when `SURFACE.md` has one (the item whose line cites `` `.spec/security/audit/deps/` ``), and says `Auditoria de dependências não executada.` when it does not.
 
-- Exit `1` → re-delegate `security-triage` with `mode: fix` and the gate output verbatim (long → write it to `.spec/security/.handoff/triage-gate.txt` and pass the path). At most **2** correction cycles.
-- Still red → stop and report the gate output. Never present a failing report at the checkpoint, and never patch `REPORT.md` yourself.
+- Exit `1` → re-delegate `security-triage` with `mode: fix` and the gate output verbatim (long → write it to `.spec/security/.handoff/triage-gate.txt` and pass the path). It returns the whole corrected file the same way: write it as above, then run the gate again. At most **2** correction cycles.
+- Still red → stop and report the gate output. Never present a failing report at the checkpoint, and never patch `REPORT.md` yourself — what you write is exactly what the agent returned.
 
 ### 4 — CP3: decide
 
@@ -257,7 +257,7 @@ No `FIXES.md` → only the last two lines apply, after the code changes. Warn: a
 ## Handoff budget
 
 - Router → agent prompt: operational prose ≤ 1500 chars. Large content (inventory, report, gate output, decisions) passes as **file paths** the agent Reads itself — never inline. Inline only when ≤ 400 chars total.
-- Agent → router: paths + summary ≤ 600 bytes. Never inline artifact content; Read the file yourself when you need it.
+- Agent → router: paths + summary ≤ 600 bytes. Never inline artifact content; Read the file yourself when you need it. The one exception is `security-triage`, which returns the whole `REPORT.md` between its markers (Claude Code does not let it write the file).
 - Keep the same prompt prefix across invocations of each agent; dynamic content (`mode`, `gate`) goes at the end (cache reuse).
 
 ## Rules
@@ -265,7 +265,7 @@ No `FIXES.md` → only the last two lines apply, after the code changes. Warn: a
 - **Thin router** — no REPORT/FIXES template content in this file; the agents own the shapes, the gate script owns the contract.
 - **Delegate plugin-namespaced** (`bc-harness:security-triage`, `bc-harness:security-fixplan`), never bare.
 - **The developer decides, at CP3 only.** Never decide a finding, never propose a default decision, never write a reason on the developer's behalf. Agents never ask the developer anything; questions come from you.
-- **Bookkeeping is mechanical.** `inventory.tsv` and `DECISIONS.tsv` are written only by `check-triage.sh`. You write only `triage/answers.tsv` and files under `.handoff/`, and you rename an outdated `FIXES.md` to `FIXES.md.prev`.
+- **Bookkeeping is mechanical.** `inventory.tsv` and `DECISIONS.tsv` are written only by `check-triage.sh`. You write only `triage/answers.tsv`, files under `.handoff/`, and `REPORT.md` exactly as `security-triage` returned it; and you rename an outdated `FIXES.md` to `FIXES.md.prev`.
 - **Never write application code.** The pipeline writes only under `.spec/security/`. Fixes are applied by `ralph.sh`, never by this command.
 - **Never execute a proof of concept** and never start, reset or exec into the sandbox — triage reads what the audit produced. Only `ralph.sh` runs PoCs, only inside the approved sandbox.
 - **Never run anything against a deployed environment.** No connection to production, staging or any remote host.

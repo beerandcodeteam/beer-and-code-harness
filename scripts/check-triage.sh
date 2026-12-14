@@ -6,7 +6,7 @@
 #
 #   collect    SURFACE.md + audit/results/phase-NN.tsv (9 colunas) + DECISIONS.tsv
 #              -> triage/inventory.tsv: um achado por linha, com o estado
-#   report     gate do REPORT.md (escrito pelo agente security-triage)
+#   report     gate do REPORT.md (texto do agente security-triage, gravado pelo router)
 #   decisions  aplica triage/answers.tsv (respostas do CP3) em DECISIONS.tsv
 #   fixes      gate do FIXES.md (escrito pelo agente security-fixplan)
 #
