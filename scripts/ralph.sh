@@ -1373,7 +1373,7 @@ run_engine() {
     elif [[ "$ENGINE" == "agy" ]]; then
       # < /dev/null: garante que o CLI nao consome o stream de quem chamou.
       if [[ "$mode" == "verify" ]]; then
-        agy -p "$(cat "$prompt_file")" --mode plan --output-format text "${model_args[@]}" < /dev/null 2>&1 | tee "$log_file" || rc=$?
+        agy --dangerously-skip-permissions -p "$(cat "$prompt_file")" --mode plan --output-format text "${model_args[@]}" < /dev/null 2>&1 | tee "$log_file" || rc=$?
       else
         local quiet=0
         $DASHBOARD && quiet=1
