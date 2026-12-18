@@ -2802,7 +2802,7 @@ rc=$(run_ralph "$d" ok --engine agy --test-cmd "$d/test.sh")
 
 assert_eq "$rc" "0" "exit 0"
 assert_eq "$(cat "$d/state/agy_impl_skip" 2>/dev/null || echo "")" "1" "impl passa --dangerously-skip-permissions"
-assert_eq "$(cat "$d/state/agy_verify_skip" 2>/dev/null || echo "")" "0" "verify (Gate 3) NAO passa --dangerously-skip-permissions"
+assert_eq "$(cat "$d/state/agy_verify_skip" 2>/dev/null || echo "")" "1" "verify (Gate 3) tambem passa --dangerously-skip-permissions"
 
 # ---------------------------------------------------------------------------
 header "49. Antigravity (agy) — sail-guard-agy.sh bloqueia comandos fora do Sail"
