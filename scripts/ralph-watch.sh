@@ -53,8 +53,14 @@
 #
 # Vocabulario de status:
 #   fase  pending | running | done | failed | skipped
-#   task  pending | running | done | incomplete
+#   task  pending | running | done | incomplete | finding
 #   gate  pending | run | pass | fail | skip
+#
+# Perfil security (META profile=security): task "finding" = check auditado com
+# achado (CONFIRMED, SUSPECT ou REJECTED), rotulo "⚑ Achado"; conta como
+# processada na barra de tasks. O bloco PROGRESSO mostra "Achados:" (META
+# findings, placar do run) no lugar de "Teste:", com "N reaproveitadas" (META
+# reused: fases materializadas do store, sem sessao) quando houver.
 
 set -uo pipefail
 
@@ -73,7 +79,7 @@ while [[ $# -gt 0 ]]; do
     --interval=*) INTERVAL="${1#*=}"; shift ;;
     --no-color)   USE_COLOR=false; shift ;;
     --color)      FORCE_COLOR=true; shift ;;
-    -h|--help)    sed -n '2,56p' "$0"; exit 0 ;;
+    -h|--help)    sed -n '2,62p' "$0"; exit 0 ;;
     *)            REPO="$1"; shift ;;
   esac
 done
@@ -146,7 +152,7 @@ read_state() {
           if [ -n "$LIVE_PHASE" ] && [ -n "${TK_STATUS[$LIVE_PHASE:$a]+x}" ]; then
             # nao rebaixa uma task ja confirmada pelo verificador (gate 3)
             case "${TK_STATUS[$LIVE_PHASE:$a]}" in
-              done|incomplete) ;;
+              done|incomplete|finding) ;;
               *) TK_STATUS[$LIVE_PHASE:$a]="$b" ;;
             esac
           fi
@@ -235,6 +241,7 @@ status_label() {
     running)    printf '%s▶ Em execução%s' "$C_YELLOW" "$C_RESET" ;;
     failed)     printf '%s✗ Falhou%s'      "$C_RED"    "$C_RESET" ;;
     incomplete) printf '%s! Incompleta%s'  "$C_RED"    "$C_RESET" ;;
+    finding)    printf '%s⚑ Achado%s'      "$C_RED"    "$C_RESET" ;;
     skipped)    printf '%s– Pulada%s'      "$C_GREY"   "$C_RESET" ;;
     *)          printf '%s· Pendente%s'    "$C_GREY"   "$C_RESET" ;;
   esac
@@ -246,6 +253,7 @@ status_plain() {
     running)    printf '▶ Em execução' ;;
     failed)     printf '✗ Falhou' ;;
     incomplete) printf '! Incompleta' ;;
+    finding)    printf '⚑ Achado' ;;
     skipped)    printf '– Pulada' ;;
     *)          printf '· Pendente' ;;
   esac
@@ -268,14 +276,14 @@ gate_mark_plain() {
   esac
 }
 
-# Rotulos memoizados. O vocabulario e fechado (6 status, 5 marcas de gate), e as
+# Rotulos memoizados. O vocabulario e fechado (7 status, 5 marcas de gate), e as
 # funcoes acima continuam sendo a unica fonte de verdade: a tabela e derivada
 # delas uma vez no startup, entao mudar um rotulo continua sendo mexer em um
 # lugar so. Quem monta linha le da tabela e nao paga fork nenhum.
 declare -A ST_LABEL ST_PLAIN GM_LABEL GM_PLAIN
 init_labels() {
   local s
-  for s in done running failed incomplete skipped pending; do
+  for s in done running failed incomplete finding skipped pending; do
     ST_LABEL[$s]=$(status_label "$s")
     ST_PLAIN[$s]=$(status_plain "$s")
   done
@@ -411,7 +419,8 @@ task_counts() {
   for num in "${PHASE_NUMS[@]}"; do
     for ((i=1; i<=${TK_COUNT[$num]:-0}; i++)); do
       TK_TOTAL=$((TK_TOTAL + 1))
-      [ "${TK_STATUS[$num:$i]:-pending}" = "done" ] && TK_DONE=$((TK_DONE + 1))
+      # finding (perfil security) e check auditado: conta como processado
+      case "${TK_STATUS[$num:$i]:-pending}" in done|finding) TK_DONE=$((TK_DONE + 1)) ;; esac
     done
   done
 }
@@ -482,8 +491,15 @@ draw_panels() {
   L+=("$l1"); printf -v tmp 'Fases  %s  [%s]  %s' "$n_ph" "$blank" "$p_ph"; LP+=("$tmp")
   L+=("$l2"); printf -v tmp 'Tasks  %s  [%s]  %s' "$n_tk" "$blank" "$p_tk"; LP+=("$tmp")
   L+=(""); LP+=("")
-  printf -v tmp '%sTeste:%s %s' "$C_GREY" "$C_RESET" "${META[test_cmd]:-—}"; L+=("$tmp")
-  printf -v tmp 'Teste: %s' "${META[test_cmd]:-—}"; LP+=("$tmp")
+  if [ "${META[profile]:-impl}" = "security" ]; then
+    local reused=""
+    [[ "${META[reused]:-0}" =~ ^[1-9][0-9]*$ ]] && reused="  ·  ${META[reused]} reaproveitadas"
+    printf -v tmp '%sAchados:%s %s%s' "$C_GREY" "$C_RESET" "${META[findings]:-—}" "$reused"; L+=("$tmp")
+    printf -v tmp 'Achados: %s%s' "${META[findings]:-—}" "$reused"; LP+=("$tmp")
+  else
+    printf -v tmp '%sTeste:%s %s' "$C_GREY" "$C_RESET" "${META[test_cmd]:-—}"; L+=("$tmp")
+    printf -v tmp 'Teste: %s' "${META[test_cmd]:-—}"; LP+=("$tmp")
+  fi
 
   local cur="${META[phase_cur]:-}"
   local fase_txt="—"

@@ -40,6 +40,8 @@ Três pipelines independentes que se encaixam:
 
 Transversal a tudo: **`/ai-context`** mantém a árvore de contexto (`AGENTS.md`, `CLAUDE.md`, `docs/agents/*.md`) sincronizada com o código real.
 
+Em construção: o pipeline de **auditoria de segurança**. O **`/security:recon`** mapeia o ciclo de vida da requisição e inventaria todo ponto de entrada num documento executável pelo `ralph.sh`; o **`/security:sandbox`** monta o ambiente isolado onde as provas de conceito vão rodar. O **`ralph.sh --profile security`** audita cada item em sessão nova, com as provas de conceito executadas pelo ralph dentro do sandbox, e nos runs seguintes reanalisa só o que mudou. O **`/security:triage`** consolida os achados por causa raiz, registra as decisões do desenvolvedor e escreve o `FIXES.md`, que o `ralph.sh` aplica como qualquer documento de fases — a auditoria e a triagem seguintes mostram os achados corrigidos como resolvidos.
+
 ## Instalação
 
 ### Claude Code
@@ -155,6 +157,95 @@ Regras centrais:
 - **Preserva blocos de terceiros** — regiões `<tag>...</tag>` (ex.: Laravel Boost) são re-anexadas verbatim na regeneração.
 - Filtros `+id` / `-id` geram só um subconjunto (ex.: `/ai-context +AGENTS +architecture`).
 
+### `/security:recon` — auditoria de segurança, etapa 1: mapear a superfície
+
+```
+/security:recon [contexto opcional]
+```
+
+Mapeia a aplicação antes de qualquer auditoria — nunca procura vulnerabilidades. Produz, em `.spec/security/` (fora do git via `.git/info/exclude`):
+
+| Artefato | Conteúdo |
+|---|---|
+| `LIFECYCLE.md` | Por onde a requisição entra e todos os caminhos que pode percorrer: entrypoints, estágios do pipeline em ordem de execução, fronteiras de confiança, papéis, mecanismos globais (mapeados para o OWASP Top 10:2025) |
+| `enumerate.sh` | Script read-only que lista todo ponto de entrada, um por linha, em `.enum/<kind>.txt` |
+| `deps-audit.sh` | Auditoria read-only das dependências pelos lockfiles (`composer audit`, `npm audit` ou o equivalente da stack; `osv-scanner` como fallback) em `audit/deps/` — o loop de auditoria roda antes de todo run |
+| `SURFACE.md` | O inventário, no dialeto do `ralph.sh` — um `## Phase` por item de auditoria: `[G]` mecanismos globais, `[A]` grupos de acesso (rotas, operações GraphQL, ações de componente, jobs, consumers, tarefas agendadas, comandos de console), `[F]` fluxos multi-etapa |
+| `ACCESS.md` | Matriz papel × entrada — o gabarito de autorização que permite à auditoria distinguir defeito de regra |
+
+Características principais:
+
+- **Inventário, não análise** — cada entrada registra só fatos (handler, guardas, nomes dos inputs, tags). Cada item é auditado depois, sozinho, em sessão própria.
+- **Completude é mecânica** — o roteador roda o `enumerate.sh` e o `scripts/check-surface.sh` compara a saída com o inventário linha a linha; toda divergência precisa estar justificada no próprio arquivo.
+- **Tier é computado, nunca julgado** — derivado das tags de cada entrada (`critical` → `low`). As fases seguem a ordem de tier: uma auditoria interrompida já cobriu os itens de maior risco.
+- **Checkpoint humano (CP1)** — o desenvolvedor confirma papéis e tipos de entrada e responde só as perguntas de autorização que o código não responde: célula inferida da *ausência* de checagem nunca é assumida como regra. Célula sem resposta fica `?`.
+- **Dependência é auditada, não lembrada** — o `deps-audit.sh` confere os lockfiles contra as bases de advisories, e o mecanismo de dependências ganha um item fixo no inventário cujo trabalho é decidir, advisory por advisory, se o código vulnerável é alcançável nesta aplicação. Rodar o `/security:recon` de novo sobre um inventário feito antes disso oferece adicionar só isso (`deps-audit.sh` + o item), sem regerar o resto.
+- **Só a cópia local** — nunca toca ambiente implantado.
+
+### `/security:sandbox` — auditoria de segurança, etapa 2: sandbox isolado
+
+```
+/security:sandbox
+```
+
+Monta e valida o ambiente descartável onde as provas de conceito vão rodar. Exige os artefatos da etapa 1 e Docker Compose (único backend de isolamento nesta versão). Produz, em `.spec/security/`:
+
+| Artefato | Conteúdo |
+|---|---|
+| `SANDBOX.md` | A receita que o desenvolvedor revisa: serviços, o que substituiu cada dependência externa, personas, estratégia de reset, isolamento, limites |
+| `sandbox/sandbox.sh` | O contrato de máquina: `up`, `health`, `reset`, `fingerprint`, `exec`, `status`, `down` |
+| `sandbox/compose.yaml` | Projeto Compose próprio — nunca compartilha containers, redes, volumes ou banco com o ambiente de dev |
+| `sandbox/.env.sandbox`, `sandbox/personas.env` | Env falso da aplicação e credenciais sintéticas (dois atores por papel humano, para testar acesso ao recurso de outro) |
+
+Características principais:
+
+- **Isolamento é mecânico, não promessa** — toda rede é `internal` (sem saída), nada é publicado no host, o código da aplicação é montado read-only. O `scripts/check-sandbox.sh --live` prova isso contra os containers rodando: metadados do Docker, sonda de saída com controle positivo e prova de reset (muta → fingerprint muda → reset → fingerprint volta).
+- **Sem segredo real, sem dado real** — o `.env` nunca é lido por agente; o próprio gate compara valores e reprova se uma credencial do sandbox for igual a uma real, imprimindo só o nome da chave. Só dados sintéticos; serviços externos viram fakes dentro do sandbox.
+- **Checkpoint humano (CP2)** — o desenvolvedor aprova o sandbox uma vez. A aprovação é um hash dos arquivos do sandbox: qualquer mudança posterior a invalida e o loop de auditoria se recusa a rodar até nova aprovação.
+
+### `/security:triage` — auditoria de segurança, etapa 4: triagem e plano de correção
+
+```
+/security:triage [contexto opcional]
+```
+
+Transforma os vereditos da auditoria em decisões, e as decisões em trabalho. Exige o `SURFACE.md` e ao menos uma fase auditada em `.spec/security/audit/results/`. Não executa prova de conceito e não altera código da aplicação. Produz, em `.spec/security/`:
+
+| Artefato | Conteúdo |
+|---|---|
+| `triage/inventory.tsv` | Todo achado das fases auditadas (`CONFIRMED`, `SUSPECT`, `REJECTED`) mais os já decididos que sumiram, cada um com seu estado — escrito por `scripts/check-triage.sh collect` |
+| `REPORT.md` | Achados consolidados por causa raiz: severidade por impacto × explorabilidade, confiança, OWASP, causa, impacto, exploração, evidência, correção sugerida; uma seção de dependências (cada advisory: alcançável ou não, por quê, e a causa raiz); decisões herdadas; achados resolvidos; o que o sandbox não prova; checklist manual do que vive fora do repositório |
+| `DECISIONS.tsv` | Uma decisão por achado — `fix`, `accept`, `false-positive`, `investigate` — com motivo, data, o hash do código sobre o qual foi tomada e o status (`open`/`resolved`). Escrito só pelo script, a partir das respostas do CP3 |
+| `FIXES.md` | Uma fase do `ralph.sh` por causa raiz a corrigir: primeiro o teste de regressão derivado da prova de conceito, depois a correção mínima na causa raiz |
+
+Características principais:
+
+- **Chave estável de achado** — os IDs dos checks são posicionais e mudam quando o `/security:recon` roda de novo; o achado é identificado pelo conteúdo do check (`ckey`, hash da chave da entrada ou do texto do item) mais as categorias OWASP. As decisões sobrevivem a um inventário regenerado.
+- **Causa raiz, não sintoma** — a mesma falta de controle em trinta pontos de entrada é um item a decidir e uma correção.
+- **Checkpoint humano (CP3)** — só as causas raiz com achado novo ou que voltou são perguntadas: Corrigir, Aceitar risco, Falso positivo ou Investigar. Aceitar risco e falso positivo exigem motivo. Critical e high são perguntadas uma a uma; de medium para baixo dá para decidir em bloco por severidade; uma causa raiz pode ser dividida para decidir achado por achado.
+- **Decisão é lembrada, não vale para sempre** — cada uma registra o hash do código de que dependia:
+
+| Estado | Significado | Perguntado no CP3 |
+|---|---|---|
+| `new` | sem decisão | sim |
+| `revalidate` | risco aceito ou falso positivo, e o código mudou desde então; fix decidido, o código mudou e o achado persiste; em investigação; ou resolvido antes e encontrado de novo | sim, com a decisão anterior |
+| `pending-fix` | fix decidido, código inalterado — ainda não aplicado | não — continua no `FIXES.md` |
+| `carried` | risco aceito ou falso positivo, código inalterado | não — listado como herdado |
+| `resolved` | tinha decisão e a auditoria não o encontra mais | não — listado como resolvido |
+
+- **Gates mecânicos** — o `scripts/check-triage.sh` (`collect`, `report`, `decisions`, `fixes`) valida cada artefato: todo achado em exatamente uma causa raiz, confiança recalculada, evidência citada, listas de herdados e resolvidos exatas; todo fix decidido em exatamente uma fase, teste de regressão primeiro, todo PoC citado. Artefato vermelho volta para o agente que o escreveu (no máximo 2 ciclos) e nunca chega ao desenvolvedor nem ao ralph.
+- **O ciclo completo** — até os achados voltarem como resolvidos:
+
+```
+/security:triage                                                  # REPORT.md + CP3 + FIXES.md
+./ralph.sh .spec/security/FIXES.md --engine claude --dashboard    # aplica os fixes, um commit por fase
+bash .spec/security/sandbox/sandbox.sh up
+./ralph.sh --profile security --engine claude --dashboard         # re-auditoria incremental: só o que mudou
+/security:triage                                                  # achados corrigidos voltam como resolvidos
+```
+
+Fix que muda dependências (lockfile) ou migrations deixa o sandbox defasado — refaça com `/security:sandbox` antes da re-auditoria. Fix aberto de achado cuja fase não foi auditada no run atual (`stale` ou `missing`) fica fora do `FIXES.md`, com aviso do gate, até a fase ser auditada de novo.
+
 ## `scripts/ralph.sh` — orquestrador de execução
 
 Lê um documento de fases, quebra pelo heading `## Phase N: <título>` e alimenta cada fase a uma sessão **nova** do Codex CLI ou Claude Code, sem interação humana, do início ao fim.
@@ -197,12 +288,15 @@ Projeto Laravel Sail: a suite roda **dentro do container** (`vendor/bin/sail tes
 | Opção | Efeito |
 |---|---|
 | `--engine codex\|claude\|opencode\|agy` | Engine de implementação (default: `codex`) |
-| `--from N` | Começa na fase N (limpa o progresso das fases ≥ N) |
+| `--from N` | Começa na fase N (perfil de implementação: limpa o progresso das fases ≥ N) |
+| `--to N` | Para depois da fase N — com `--from`, roda uma faixa (ex.: `--from 34 --to 54`) |
 | `--keep-going` | Continua após fase falhar (cria commit `wip(phase-N)`; default: para) |
 | `--max-cycles N` | Ciclos de correção por fase (default: 3) |
 | `--test-cmd "<cmd>"` | Comando de teste do projeto (gate 2) |
 | `--verify-model "<model>"` | Sobrescreve o modelo do verificador no gate 3 |
 | `--no-verify` | Desliga o gate 3 |
+| `--profile impl\|security` | `impl` (default) implementa fases; `security` audita o `SURFACE.md` (ver abaixo) |
+| `--full` | Perfil security: ignora o store de checks analisados e reanalisa todas as fases (ver re-auditoria incremental) |
 | `--dashboard` | Painel ao vivo no terminal (ver abaixo) |
 
 | Variável | Efeito |
@@ -214,6 +308,9 @@ Projeto Laravel Sail: a suite roda **dentro do container** (`vendor/bin/sail tes
 | `RALPH_MAX_LIMIT_WAITS` | Esperas consecutivas por limite de uso, por fase (default: 20) |
 | `RALPH_LIMIT_WAIT_DEFAULT` | Fallback de espera em segundos (default: 1800) |
 | `RALPH_LIMIT_BUFFER` | Segundos extras após o reset (default: 60) |
+| `RALPH_PROFILE` | Igual a `--profile` |
+| `RALPH_POC_TIMEOUT` | Segundos por prova de conceito no perfil security (default: 180) |
+| `RALPH_DEPS_TIMEOUT` | Segundos do `deps-audit.sh` no preflight do perfil security (default: 600) |
 
 Durante cada sessão, o ralph exporta `RALPH_ENGINE`, `RALPH_PHASE_TITLE`, `RALPH_PHASE_NUM`, `RALPH_PHASE_TOTAL`, `RALPH_PHASE_ATTEMPT` e `RALPH_PHASE_MAX_ATTEMPTS` — úteis para hooks de notificação (ex.: n8n).
 
@@ -222,6 +319,42 @@ Durante cada sessão, o ralph exporta `RALPH_ENGINE`, `RALPH_PHASE_TITLE`, `RALP
 Trabalho interno em `.phases/` (registrado em `.git/info/exclude`, sem tocar o `.gitignore` do projeto): fases quebradas, prompts, logs, manifest e `.progress`. O progresso sobrevive entre execuções, mas só vale para o **mesmo input** (stamp sha256) — documento de fases alterado zera o progresso.
 
 Exit code: `0` = todas as fases verdes; `1` = alguma falhou ou abortou.
+
+### Perfil security (`--profile security`) — auditoria de segurança, etapa 3
+
+```bash
+bash .spec/security/sandbox/sandbox.sh up      # o sandbox precisa estar de pé
+./ralph.sh --profile security --engine claude --dashboard
+```
+
+Mesmo loop (split, progresso, espera por limite de uso, painel), outro trabalho: cada `## Phase` do `.spec/security/SURFACE.md` é um item de auditoria. **Nunca commita.** A saída vai para `.spec/security/audit/` (fora do git): `findings/phase-NN.md`, `poc/<ID>.sh`, `evidence/<ID>.cycle-C.log`, `results/phase-NN.tsv` (ID, veredito, evidência, nota, chave do check, OWASP, severity hint, hash das dependências, PoC) e `store/`, os checks analisados guardados para o run seguinte (abaixo).
+
+O preflight se recusa a rodar se a aprovação do sandbox (CP2) não bate mais com os arquivos do sandbox (mesmo hash do `check-sandbox.sh`) ou se `sandbox.sh health` não responde.
+
+**Auditoria de dependências.** Em seguida o preflight roda o `.spec/security/deps-audit.sh` no host (precisa de rede para consultar as bases de advisories; o sandbox não tem), em `.spec/security/audit/deps/`, e se recusa a seguir se o script alterou algo no projeto. Script ou ferramenta ausente é aviso, não aborta. A fase que tem o item de advisories recebe essa saída: o trabalho dela é alcance — a versão vulnerável é a instalada, o componente afetado é usado, a condição se aplica — uma linha `advisory:` por advisory, com prova de conceito quando o sandbox consegue mostrar. Saída mudada (advisory novo, lockfile atualizado) faz essa fase ser analisada de novo.
+
+**Pistas do CI (opcional).** Arquivos SARIF colocados em `.spec/security/ci/` (Semgrep, gitleaks… baixados do CI) são indexados no preflight (precisa de `jq`), e o prompt de cada fase recebe os hits dos arquivos que ela cita — como pista não confiável, nunca como veredito. Pistas não são dependências do store. Workflow de CI de referência: [`docs/security-ci.md`](docs/security-ci.md).
+
+| Gate | Pergunta | Como decide |
+|---|---|---|
+| 0 | O engine terminou? | Igual ao perfil de implementação |
+| 1 | A análise está completa e ficou no seu escopo? | Exatamente um `CHECK <ID>: CLEAN\|FINDING\|NA` por item da fase; `CLEAN`/`FINDING` citam `caminho:linha`. Qualquer edição fora de `.spec/security/audit/` **aborta o run inteiro** (mesmo com `--keep-going`) e fica para um humano |
+| 2 | A prova de conceito reproduz? | Executada **pelo ralph**, nunca pelo agente: reset do sandbox e PoC dentro do container `runner` (rede interna). `exit 0` = CONFIRMED, `exit 3` = SUSPECT, qualquer outro = PoC quebrado → ciclo de correção. Reset final depois da fase |
+| 3 | A evidência prova o que alega? | Verificador independente read-only (default no claude: `sonnet`). Rejeitar um `CLEAN`/`NA` → ciclo de correção; rejeitar um achado → veredito `REJECTED`, vai para a triagem |
+
+Veredito final por item: `CLEAN`, `NA`, `CONFIRMED`, `SUSPECT`, `REJECTED`. Achado é o produto, não falha: não faz o exit code ser 1.
+
+Isolamento mecânico: a sessão de análise roda **sem** `--dangerously-skip-permissions` e sem shell (claude: `Read,Glob,Grep,Write,Edit`, `Bash` negado; codex: `--sandbox workspace-write`). Ela lê código e escreve achados e PoCs; só o ralph executa PoC, e só dentro do sandbox. O prompt carrega a taxonomia OWASP Top 10:2025 e um checklist por tag de entrada.
+
+#### Re-auditoria incremental
+
+Toda fase que fecha verde é arquivada por conteúdo em `.spec/security/audit/store/<ckey>/` — uma entrada por check, pela mesma chave estável que a triagem usa: o bloco do findings, o veredito, PoC e evidência, a linha da matriz de acesso e o sha256 de cada arquivo de que a análise dependeu. No run seguinte a fase é **reaproveitada** — sem sessão de engine; findings, PoCs e results são materializados de novo com os IDs atuais, e o painel mostra a fase feita com gates `skip` — quando, para todo check da fase: o store o tem, a versão do prompt de análise é a mesma, a linha da matriz de acesso não mudou e toda dependência tem o mesmo hash. Senão a fase inteira é analisada de novo.
+
+- **Dependências da fase** — os arquivos citados no corpo dela (trechos entre crases que são arquivos existentes, sem o `:linha`), os arquivos das linhas `where:` do findings e, no engine claude, todo arquivo lido pelas sessões de análise. `.spec/`, `.phases/` e `.git/` ficam de fora; arquivo apagado conta como mudado.
+- **"Feita" = reaproveitável** — neste perfil o progresso é o store, não o `.phases/.progress`: rodar o `FIXES.md` no perfil de implementação apaga o `.phases/`, e a auditoria seguinte ainda pula tudo o que os fixes não tocaram.
+- `--full` ignora o store e analisa todas as fases (continua arquivando); `--from`/`--to` só delimitam a faixa do run: dentro dela o store continua valendo, então a auditoria pode ser feita em pedaços, e uma faixa interrompida retoma sem reanalisar o que já terminou. O relatório final e o painel contam as fases reaproveitadas.
+- Resultados da versão anterior (`results/phase-NN.tsv` de 4 colunas) são migrados para o store no primeiro run, quando os IDs ainda batem com o inventário; o resto é analisado de novo.
+- **Limitação** — a invalidação só enxerga os arquivos que a sessão leu ou citou. Mudança em código que ela nunca abriu — um middleware global, um upgrade de framework, um arquivo de config — não invalida a fase, e o engine codex não registra leituras, só citações. Depois de uma mudança ampla, rode com `--full`. Documentação (`*.md`, inclusive `AGENTS.md`/`CLAUDE.md`, que toda sessão lê) e arquivos `.env` nunca contam como dependência. A exceção dentro de `.spec/` é a saída da auditoria de dependências (`audit/deps/`), que é dependência da fase que a analisa.
 
 ## `scripts/ralph-watch.sh` — painel ao vivo
 
@@ -297,6 +430,9 @@ Por padrão a janela **segue a fase corrente**: mostra o bloco da fase inteiro q
 
 Com `--dashboard`, as linhas de log do ralph vão para `.phases/logs/ralph.log` (o painel é dono da tela) e o relatório final é impresso no terminal ao sair. Sem o `ralph-watch.sh` ao lado do `ralph.sh`, o `--dashboard` avisa e segue no modo de log — o `ralph.sh` continua sendo copiável sozinho para outro repositório.
 
+No perfil security as tasks são os checks de auditoria: um check com achado aparece como `⚑ Achado` e conta como processado, e o bloco PROGRESSO mostra a contagem de achados (`Achados:`) no lugar do comando de teste, mais quantas fases foram reaproveitadas do store.
+
+
 ### Contrato de formato do input
 
 Validado no preflight:
@@ -318,6 +454,11 @@ Os comandos são **roteadores finos** — todo conhecimento de template vive nos
 | `ai-context-inspector` | `/ai-context` §3 | Varredura read-only do repo → digest estruturado |
 | `ai-context-core` | `/ai-context` §4 | Digest → `AGENTS.md` + `CLAUDE.md` |
 | `ai-context-docs` | `/ai-context` §4 | Digest → 8 arquivos `docs/agents/*.md` |
+| `security-recon` | `/security:recon` §4 | Mapa do ciclo de vida da requisição (`LIFECYCLE.md`) + `enumerate.sh` e `deps-audit.sh` read-only; mapeia, nunca julga |
+| `security-surface` | `/security:recon` §7, §10 | Enumeração → `SURFACE.md` + `ACCESS.md`; aplica as respostas do CP1 in-place; adiciona o item de advisories a um inventário existente |
+| `security-sandbox` | `/security:sandbox` | Autora o sandbox (`sandbox.sh`, `compose.yaml`, env, personas) + `SANDBOX.md` |
+| `security-triage` | `/security:triage` §3 | Inventário da triagem → `REPORT.md`: achados agrupados por causa raiz, severidade com critério escrito; nunca decide, nunca inventa achado |
+| `security-fixplan` | `/security:triage` §5 | Fixes decididos → `FIXES.md`: uma fase por causa raiz, teste de regressão do PoC primeiro, correção mínima; só planeja |
 
 Os dois writers de `/ai-context` rodam em paralelo (arquivos disjuntos, digest read-only).
 
@@ -334,8 +475,12 @@ commands/
                                database-schema, project-phases
   plan.md                      /plan (roteador do pipeline de planejamento)
   ai-context.md                /ai-context (roteador da árvore de contexto)
+  security/recon.md            /security:recon (auditoria de segurança, etapa 1)
+  security/sandbox.md          /security:sandbox (auditoria de segurança, etapa 2)
+  security/triage.md           /security:triage (auditoria de segurança, etapa 4)
 agents/                        specifier, clarifier, planner,
-                               ai-context-{inspector,core,docs}
+                               ai-context-{inspector,core,docs},
+                               security-{recon,surface,sandbox,triage,fixplan}
 scripts/
   ralph.sh                     orquestrador de execução por fases
   ralph-watch.sh               painel ao vivo do run (lê .phases/state/)
@@ -343,6 +488,15 @@ scripts/
   check-init-drift.sh          guarda contra drift textual das regras
                                duplicadas nos comandos init
   check-shell.sh               bash -n + shellcheck em scripts/*.sh
+  check-surface.sh             gate mecânico do inventário de segurança
+                               (SURFACE.md + ACCESS.md x enumeração)
+  test-check-surface.sh        suite red/green do check-surface.sh
+  check-sandbox.sh             gate mecânico do sandbox de auditoria
+                               (estático, --live, --approve)
+  test-check-sandbox.sh        suite red/green do check-sandbox.sh (docker fake)
+  check-triage.sh              gate mecânico da triagem (collect, report,
+                               decisions, fixes)
+  test-check-triage.sh         suite red/green do check-triage.sh
 docs/plans/                    planos de hardening internos do harness
 ```
 
@@ -352,6 +506,10 @@ docs/plans/                    planos de hardening internos do harness
 scripts/test-ralph.sh        # suite do ralph.sh — binários fake `claude`/`codex`/`opencode`/`agy`
                              # no PATH, zero rede, zero token; exit 0 = verde
 scripts/test-ralph.sh <caso> # roda um caso específico
+scripts/test-check-surface.sh  # suite do check-surface.sh — uma mutação por caso,
+                               # roda uma vez por awk disponível (gawk, mawk, busybox)
+scripts/test-check-sandbox.sh  # suite do check-sandbox.sh — `docker` fake no PATH, zero rede
+scripts/test-check-triage.sh   # suite do check-triage.sh — fixtures sintéticas, roda uma vez por awk (gawk, mawk)
 scripts/check-shell.sh       # bash -n em todos os scripts + shellcheck se disponível
 scripts/check-init-drift.sh  # âncoras verbatim das regras compartilhadas dos init:*
 ```
