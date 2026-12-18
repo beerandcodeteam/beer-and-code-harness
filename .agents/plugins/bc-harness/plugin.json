@@ -1,0 +1,9 @@
+{
+  "name": "bc-harness",
+  "displayName": "Beer and Code Harness",
+  "version": "0.2.0",
+  "description": "Beer and Code harness — commands, agents, and Sail guards for structured spec, phased planning, and autonomous execution.",
+  "author": {
+    "name": "Beer and Code"
+  }
+}
