@@ -40,11 +40,31 @@ In progress: a **security audit** pipeline. **`/security:recon`** maps the reque
 
 ## Installation
 
-This repository is a Claude Code plugin (`.claude-plugin/plugin.json`). Install it via marketplace/local path according to your plugin setup:
+This repository is a Claude Code plugin (`.claude-plugin/plugin.json`) and also its own marketplace (`.claude-plugin/marketplace.json`, named `beer-and-code`). Installation takes two steps inside Claude Code — add the marketplace, then install the plugin from it:
 
 ```
-/plugin install bc-harness
+/plugin marketplace add beerandcodeteam/beer-and-code-harness
+/plugin install bc-harness@beer-and-code
 ```
+
+Restart Claude Code (or run `/reload-plugins`) if the commands don't show up right away.
+
+Other ways to add the marketplace:
+
+```
+/plugin marketplace add https://github.com/beerandcodeteam/beer-and-code-harness.git   # full git URL
+/plugin marketplace add /path/to/beer-and-code-harness                                 # local clone (plugin development)
+```
+
+From the terminal, outside a session: `claude plugin marketplace add beerandcodeteam/beer-and-code-harness` then `claude plugin install bc-harness@beer-and-code`.
+
+To update to the latest version:
+
+```
+/plugin marketplace update beer-and-code
+```
+
+`/plugin` with no arguments opens the interactive manager (installed plugins, marketplaces, enable/disable).
 
 Commands are namespaced: `/bc-harness:init`, `/bc-harness:plan`, etc. (abbreviated without the namespace throughout this document).
 

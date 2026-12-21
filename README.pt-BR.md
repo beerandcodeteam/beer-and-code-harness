@@ -38,11 +38,31 @@ Em construção: o pipeline de **auditoria de segurança**. O **`/security:recon
 
 ## Instalação
 
-O repositório é um plugin de Claude Code (`.claude-plugin/plugin.json`). Instale via marketplace/caminho local conforme sua configuração de plugins:
+O repositório é um plugin de Claude Code (`.claude-plugin/plugin.json`) e também o seu próprio marketplace (`.claude-plugin/marketplace.json`, com o nome `beer-and-code`). A instalação tem dois passos dentro do Claude Code — adicionar o marketplace e instalar o plugin a partir dele:
 
 ```
-/plugin install bc-harness
+/plugin marketplace add beerandcodeteam/beer-and-code-harness
+/plugin install bc-harness@beer-and-code
 ```
+
+Reinicie o Claude Code (ou rode `/reload-plugins`) se os comandos não aparecerem de imediato.
+
+Outras formas de adicionar o marketplace:
+
+```
+/plugin marketplace add https://github.com/beerandcodeteam/beer-and-code-harness.git   # URL git completa
+/plugin marketplace add /caminho/para/beer-and-code-harness                            # clone local (desenvolvimento do plugin)
+```
+
+Pelo terminal, fora de uma sessão: `claude plugin marketplace add beerandcodeteam/beer-and-code-harness` e depois `claude plugin install bc-harness@beer-and-code`.
+
+Para atualizar para a versão mais recente:
+
+```
+/plugin marketplace update beer-and-code
+```
+
+`/plugin` sem argumentos abre o gerenciador interativo (plugins instalados, marketplaces, habilitar/desabilitar).
 
 Os comandos ficam disponíveis com namespace: `/bc-harness:init`, `/bc-harness:plan`, etc. (nesta documentação, abreviados sem o namespace).
 
